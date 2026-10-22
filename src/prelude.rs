@@ -21,12 +21,8 @@ pub use crate::shell::{
     ShellRuntime, ShellSurfaceConfigHandler, Surface, SurfaceComponentConfig, SurfaceConfigBuilder,
     SurfaceDefinition, SurfaceInfo,
 };
-pub use crate::slint_integration::{PopupWindow, slint, slint_interpreter};
-pub use crate::window::{
-    Alignment, AnchorEdges, AnchorPoint, AnchorStrategy, ConstraintAdjustment,
-    KeyboardInteractivity, Layer, Offset, OutputTarget, PopupBehavior, PopupBuilder, PopupConfig,
-    PopupHandle, PopupPosition, PopupShell, PopupSize,
-};
+pub use crate::slint_integration::{slint, slint_interpreter};
+pub use crate::window::{AnchorEdges, KeyboardInteractivity, Layer};
 pub use crate::{
     CallbackContext, Error, Handle, Result, SurfaceHandle, SurfaceInstanceId, SurfaceTarget,
     calloop,

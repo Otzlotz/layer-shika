@@ -1,15 +1,3 @@
-use crate::{logger, wayland::{
-    config::{LayerSurfaceConfig, ShellSurfaceConfig, WaylandSurfaceConfig},
-    globals::context::GlobalContext,
-    managed_proxies::{ManagedWlKeyboard, ManagedWlPointer},
-    ops::WaylandSystemOps,
-    outputs::{OutputManager, OutputManagerContext},
-    rendering::RenderableSet,
-    session_lock::{LockPropertyOperation, OutputFilter},
-    surfaces::{app_state::AppState, event_context::SharedPointerSerial, layer_surface::{SurfaceCtx, SurfaceSetupParams}, popup_manager::{PopupContext, PopupManager}, surface_builder::{PlatformWrapper, SurfaceStateBuilder}, surface_state::SurfaceState},
-}};
-use layer_shika_domain::value_objects::handle::SurfaceHandle;
-use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
 use crate::{
     errors::{EventLoopError, LayerShikaError, RenderingError, Result},
     rendering::{
@@ -18,30 +6,49 @@ use crate::{
         slint_integration::platform::CustomSlintPlatform,
     },
 };
+use crate::{
+    logger,
+    wayland::{
+        config::{LayerSurfaceConfig, ShellSurfaceConfig, WaylandSurfaceConfig},
+        globals::context::GlobalContext,
+        ops::WaylandSystemOps,
+        outputs::{OutputManager, OutputManagerContext},
+        rendering::RenderableSet,
+        surfaces::{
+            app_state::AppState,
+            layer_surface::{SurfaceCtx, SurfaceSetupParams},
+            surface_builder::{PlatformWrapper, SurfaceStateBuilder},
+            surface_state::SurfaceState,
+        },
+    },
+};
 use core::result::Result as CoreResult;
 use layer_shika_domain::errors::DomainError;
 use layer_shika_domain::ports::shell::ShellSystemPort;
-use layer_shika_domain::value_objects::lock_config::LockConfig;
-use layer_shika_domain::value_objects::lock_state::LockState;
+use layer_shika_domain::value_objects::handle::SurfaceHandle;
 use layer_shika_domain::value_objects::output_handle::OutputHandle;
 use layer_shika_domain::value_objects::output_info::OutputInfo;
 use slint::{
-    LogicalPosition, PhysicalSize, PlatformError, WindowPosition,
-    platform::{WindowAdapter, femtovg_renderer::FemtoVGRenderer, set_platform, update_timers_and_animations},
+    LogicalPosition, PhysicalSize, WindowPosition,
+    platform::{femtovg_renderer::FemtoVGRenderer, set_platform, update_timers_and_animations},
 };
-use slint_interpreter::{ComponentInstance, CompilationResult};
+use slint_interpreter::ComponentInstance;
 use smithay_client_toolkit::reexports::calloop::{
     EventLoop, Interest, LoopHandle, Mode, PostAction, generic::Generic,
 };
 use std::cell::RefCell;
+use std::io::ErrorKind;
 use std::rc::Rc;
+use std::time::Duration;
+use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::{
-    Connection, EventQueue, Proxy, QueueHandle,
-    backend::ObjectId,
-    protocol::{wl_pointer::WlPointer, wl_surface::WlSurface},
+    Connection, EventQueue, Proxy,
+    backend::{ObjectId, WaylandError},
+    protocol::wl_surface::WlSurface,
 };
 
-type PopupManagersAndSurfaces = (Vec<Rc<PopupManager>>, Vec<Rc<ZwlrLayerSurfaceV1>>);
+/// Interval between two frames while a Slint animation is running (~60 Hz).
+const ANIMATION_FRAME: Duration = Duration::from_millis(16);
 
 struct OutputSetup {
     output_id: ObjectId,
@@ -58,9 +65,6 @@ struct OutputManagerParams<'a> {
     connection: &'a Connection,
     layer_surface_config: LayerSurfaceConfig,
     render_factory: &'a Rc<RenderContextFactory>,
-    popup_context: &'a PopupContext,
-    pointer: &'a Rc<WlPointer>,
-    shared_serial: &'a Rc<SharedPointerSerial>,
 }
 
 pub struct WaylandShellSystem {
@@ -68,6 +72,34 @@ pub struct WaylandShellSystem {
     connection: Rc<Connection>,
     event_queue: EventQueue<AppState>,
     event_loop: EventLoop<'static, AppState>,
+}
+
+/// Fetch the events of the bound `wl_outputs` so that `AppState` knows name/geometry.
+fn prefetch_output_metadata(
+    event_queue: &mut EventQueue<AppState>,
+    app_state: &mut AppState,
+) -> Result<()> {
+    for _ in 0..2 {
+        event_queue
+            .roundtrip(app_state)
+            .map_err(|e| LayerShikaError::InvalidInput {
+                message: format!("wl_output roundtrip failed: {e}"),
+            })?;
+    }
+    Ok(())
+}
+
+/// Info for the policy: filled from `AppState`, otherwise the old behaviour.
+fn policy_info(app_state: &AppState, output: &WlOutput, index: usize) -> OutputInfo {
+    app_state
+        .get_handle_by_output_id(&output.id())
+        .and_then(|h| app_state.get_output_info(h))
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut info = OutputInfo::new(OutputHandle::new());
+            info.set_primary(index == 0);
+            info
+        })
 }
 
 impl WaylandShellSystem {
@@ -148,8 +180,8 @@ impl WaylandShellSystem {
         global_ctx: &GlobalContext,
         connection: &Connection,
         event_queue: &mut EventQueue<AppState>,
-        pointer: &Rc<WlPointer>,
         layer_surface_config: &LayerSurfaceConfig,
+        app_state: &AppState,
     ) -> Result<Vec<OutputSetup>> {
         let layer_shell =
             global_ctx
@@ -164,12 +196,8 @@ impl WaylandShellSystem {
         let mut setups = Vec::new();
 
         for (index, output) in global_ctx.outputs.iter().enumerate() {
-            let is_primary = index == 0;
-
-            let mut temp_info = OutputInfo::new(OutputHandle::new());
-            temp_info.set_primary(is_primary);
-
-            if !config.output_policy.should_render(&temp_info) {
+            let info = policy_info(app_state, output, index);
+            if !config.output_policy.should_render(&info) {
                 logger::info!("Skipping output {} due to output policy", index);
                 continue;
             }
@@ -205,7 +233,6 @@ impl WaylandShellSystem {
                 .with_width(config.width)
                 .with_exclusive_zone(config.exclusive_zone)
                 .with_connection(Rc::new(connection.clone()))
-                .with_pointer(Rc::clone(pointer))
                 .with_window(Rc::clone(&window));
 
             if let Some(fs) = &surface_ctx.fractional_scale {
@@ -229,7 +256,7 @@ impl WaylandShellSystem {
         Ok(setups)
     }
 
-    fn setup_platform(setups: &[OutputSetup]) -> Result<Rc<CustomSlintPlatform>> {
+    fn setup_platform(setups: &[OutputSetup]) -> Result<()> {
         let first_setup = setups
             .first()
             .ok_or_else(|| LayerShikaError::InvalidInput {
@@ -242,38 +269,19 @@ impl WaylandShellSystem {
             platform.add_window(Rc::clone(&setup.window));
         }
 
-        set_platform(Box::new(PlatformWrapper(Rc::clone(&platform))))
+        set_platform(Box::new(PlatformWrapper(platform)))
             .map_err(|e| LayerShikaError::PlatformSetup { source: e })?;
 
-        Ok(platform)
+        Ok(())
     }
 
-    fn create_window_states(
-        setups: Vec<OutputSetup>,
-        popup_context: &PopupContext,
-        shared_serial: &Rc<SharedPointerSerial>,
-        app_state: &mut AppState,
-    ) -> Result<PopupManagersAndSurfaces> {
-        let mut popup_managers = Vec::new();
-        let mut layer_surfaces = Vec::new();
-
+    fn create_window_states(setups: Vec<OutputSetup>, app_state: &mut AppState) -> Result<()> {
         for setup in setups {
-            let mut per_output_surface = SurfaceState::new(setup.builder).map_err(|e| {
+            let per_output_surface = SurfaceState::new(setup.builder).map_err(|e| {
                 LayerShikaError::WindowConfiguration {
                     message: e.to_string(),
                 }
             })?;
-
-            let popup_manager = Rc::new(PopupManager::new(
-                popup_context.clone(),
-                Rc::clone(per_output_surface.display_metrics()),
-            ));
-
-            per_output_surface.set_popup_manager(Rc::clone(&popup_manager));
-            per_output_surface.set_shared_pointer_serial(Rc::clone(shared_serial));
-
-            popup_managers.push(Rc::clone(&popup_manager));
-            layer_surfaces.push(per_output_surface.layer_surface());
 
             app_state.add_shell_surface(
                 &setup.output_id,
@@ -284,7 +292,7 @@ impl WaylandShellSystem {
             );
         }
 
-        Ok((popup_managers, layer_surfaces))
+        Ok(())
     }
 
     fn init_state(
@@ -298,53 +306,27 @@ impl WaylandShellSystem {
         )?);
         let layer_surface_config = Self::create_layer_surface_config(config);
 
-        let pointer = Rc::new(global_ctx.seat.get_pointer(&event_queue.handle(), ()));
-        let keyboard = Rc::new(global_ctx.seat.get_keyboard(&event_queue.handle(), ()));
-        let shared_serial = Rc::new(SharedPointerSerial::new());
-
-        let mut app_state = AppState::new(
-            ManagedWlPointer::new(Rc::clone(&pointer), Rc::new(connection.clone())),
-            ManagedWlKeyboard::new(Rc::clone(&keyboard), Rc::new(connection.clone())),
-            Rc::clone(&shared_serial),
-        );
+        // Pointer and keyboard are only created once the seat reports them (see Dispatch<WlSeat>).
+        let mut app_state = AppState::new();
 
         app_state.set_queue_handle(event_queue.handle());
+        // Before output selection, otherwise the OutputPolicy sees no names.
+        prefetch_output_metadata(event_queue, &mut app_state)?;
 
         let render_factory =
             RenderContextFactory::new(Rc::clone(&global_ctx.render_context_manager));
-
-        let popup_context = PopupContext::new(
-            global_ctx.compositor.clone(),
-            global_ctx.xdg_wm_base.clone(),
-            global_ctx.seat.clone(),
-            global_ctx.fractional_scale_manager.clone(),
-            global_ctx.viewporter.clone(),
-            Rc::new(connection.clone()),
-            Rc::clone(&render_factory),
-        );
 
         let setups = Self::create_output_setups(
             config,
             global_ctx.as_ref(),
             connection,
             event_queue,
-            &pointer,
             &layer_surface_config,
+            &app_state,
         )?;
 
-        let platform = Self::setup_platform(&setups)?;
-        app_state.set_slint_platform(Rc::clone(&platform));
-
-        let (popup_managers, layer_surfaces) =
-            Self::create_window_states(setups, &popup_context, &shared_serial, &mut app_state)?;
-
-        Self::setup_shared_popup_creator(
-            popup_managers,
-            layer_surfaces,
-            &platform,
-            &event_queue.handle(),
-            &shared_serial,
-        );
+        Self::setup_platform(&setups)?;
+        Self::create_window_states(setups, &mut app_state)?;
 
         let output_manager = Self::create_output_manager(&OutputManagerParams {
             config,
@@ -352,9 +334,6 @@ impl WaylandShellSystem {
             connection,
             layer_surface_config,
             render_factory: &render_factory,
-            popup_context: &popup_context,
-            pointer: &pointer,
-            shared_serial: &shared_serial,
         });
 
         app_state.set_output_manager(Rc::new(RefCell::new(output_manager)));
@@ -373,52 +352,26 @@ impl WaylandShellSystem {
             &event_queue.handle(),
         )?);
 
-        let pointer = Rc::new(global_ctx.seat.get_pointer(&event_queue.handle(), ()));
-        let keyboard = Rc::new(global_ctx.seat.get_keyboard(&event_queue.handle(), ()));
-        let shared_serial = Rc::new(SharedPointerSerial::new());
-
-        let mut app_state = AppState::new(
-            ManagedWlPointer::new(Rc::clone(&pointer), Rc::new(connection.clone())),
-            ManagedWlKeyboard::new(Rc::clone(&keyboard), Rc::new(connection.clone())),
-            Rc::clone(&shared_serial),
-        );
+        // Pointer and keyboard are only created once the seat reports them (see Dispatch<WlSeat>).
+        let mut app_state = AppState::new();
 
         app_state.set_queue_handle(event_queue.handle());
+        // Before output selection, otherwise the OutputPolicy sees no names.
+        prefetch_output_metadata(event_queue, &mut app_state)?;
 
         let render_factory =
             RenderContextFactory::new(Rc::clone(&global_ctx.render_context_manager));
-
-        let popup_context = PopupContext::new(
-            global_ctx.compositor.clone(),
-            global_ctx.xdg_wm_base.clone(),
-            global_ctx.seat.clone(),
-            global_ctx.fractional_scale_manager.clone(),
-            global_ctx.viewporter.clone(),
-            Rc::new(connection.clone()),
-            Rc::clone(&render_factory),
-        );
 
         let setups = Self::create_output_setups_multi(
             configs,
             global_ctx.as_ref(),
             connection,
             event_queue,
-            &pointer,
+            &app_state,
         )?;
 
-        let platform = Self::setup_platform(&setups)?;
-        app_state.set_slint_platform(Rc::clone(&platform));
-
-        let (popup_managers, layer_surfaces) =
-            Self::create_window_states(setups, &popup_context, &shared_serial, &mut app_state)?;
-
-        Self::setup_shared_popup_creator(
-            popup_managers,
-            layer_surfaces,
-            &platform,
-            &event_queue.handle(),
-            &shared_serial,
-        );
+        Self::setup_platform(&setups)?;
+        Self::create_window_states(setups, &mut app_state)?;
 
         let primary_config = configs.first().map(|c| &c.config);
         if let Some(config) = primary_config {
@@ -429,9 +382,6 @@ impl WaylandShellSystem {
                 connection,
                 layer_surface_config,
                 render_factory: &render_factory,
-                popup_context: &popup_context,
-                pointer: &pointer,
-                shared_serial: &shared_serial,
             });
 
             app_state.set_output_manager(Rc::new(RefCell::new(output_manager)));
@@ -451,26 +401,18 @@ impl WaylandShellSystem {
             &event_queue.handle(),
         )?);
 
-        let pointer = Rc::new(global_ctx.seat.get_pointer(&event_queue.handle(), ()));
-        let keyboard = Rc::new(global_ctx.seat.get_keyboard(&event_queue.handle(), ()));
-        let shared_serial = Rc::new(SharedPointerSerial::new());
-
-        let mut app_state = AppState::new(
-            ManagedWlPointer::new(Rc::clone(&pointer), Rc::new(connection.clone())),
-            ManagedWlKeyboard::new(Rc::clone(&keyboard), Rc::new(connection.clone())),
-            Rc::clone(&shared_serial),
-        );
+        // Pointer and keyboard are only created once the seat reports them (see Dispatch<WlSeat>).
+        let mut app_state = AppState::new();
 
         app_state.set_queue_handle(event_queue.handle());
         app_state.set_global_context(Rc::clone(&global_ctx));
 
         let platform = CustomSlintPlatform::new_empty();
-        set_platform(Box::new(PlatformWrapper(Rc::clone(&platform))))
+        set_platform(Box::new(PlatformWrapper(platform)))
             .map_err(|e| LayerShikaError::PlatformSetup { source: e })?;
-        app_state.set_slint_platform(Rc::clone(&platform));
 
         logger::info!(
-            "Minimal state initialized successfully (no layer surfaces, empty Slint platform for session locks)"
+            "Minimal state initialized successfully (no layer surfaces, empty Slint platform)"
         );
 
         Ok(app_state)
@@ -481,7 +423,7 @@ impl WaylandShellSystem {
         global_ctx: &GlobalContext,
         connection: &Connection,
         event_queue: &mut EventQueue<AppState>,
-        pointer: &Rc<WlPointer>,
+        app_state: &AppState,
     ) -> Result<Vec<OutputSetup>> {
         let layer_shell =
             global_ctx
@@ -496,16 +438,13 @@ impl WaylandShellSystem {
         let mut setups = Vec::new();
 
         for (output_index, output) in global_ctx.outputs.iter().enumerate() {
-            let is_primary = output_index == 0;
+            let info = policy_info(app_state, output, output_index);
             let output_id = output.id();
 
             for shell_config in configs {
                 let config = &shell_config.config;
 
-                let mut temp_info = OutputInfo::new(OutputHandle::new());
-                temp_info.set_primary(is_primary);
-
-                if !config.output_policy.should_render(&temp_info) {
+                if !config.output_policy.should_render(&info) {
                     logger::info!(
                         "Skipping shell surface '{}' on output {} due to output policy",
                         shell_config.name,
@@ -546,7 +485,6 @@ impl WaylandShellSystem {
                     .with_width(config.width)
                     .with_exclusive_zone(config.exclusive_zone)
                     .with_connection(Rc::new(connection.clone()))
-                    .with_pointer(Rc::clone(pointer))
                     .with_window(Rc::clone(&window));
 
                 if let Some(fs) = &surface_ctx.fractional_scale {
@@ -584,9 +522,6 @@ impl WaylandShellSystem {
             fractional_scale_manager: params.global_ctx.fractional_scale_manager.clone(),
             viewporter: params.global_ctx.viewporter.clone(),
             render_factory: Rc::clone(params.render_factory),
-            popup_context: params.popup_context.clone(),
-            pointer: Rc::clone(params.pointer),
-            shared_serial: Rc::clone(params.shared_serial),
             connection: Rc::new(params.connection.clone()),
         };
 
@@ -595,59 +530,6 @@ impl WaylandShellSystem {
             params.config.clone(),
             params.layer_surface_config,
         )
-    }
-
-    fn setup_shared_popup_creator(
-        popup_managers: Vec<Rc<PopupManager>>,
-        layer_surfaces: Vec<Rc<ZwlrLayerSurfaceV1>>,
-        platform: &Rc<CustomSlintPlatform>,
-        queue_handle: &QueueHandle<AppState>,
-        shared_serial: &Rc<SharedPointerSerial>,
-    ) {
-        let Some(first_manager) = popup_managers.first() else {
-            logger::info!("No popup managers available");
-            return;
-        };
-
-        if !first_manager.has_xdg_shell() {
-            logger::info!("xdg-shell not available, popups will not be supported");
-            return;
-        }
-
-        logger::info!(
-            "Setting up shared popup creator for {} output(s)",
-            popup_managers.len()
-        );
-
-        let queue_handle_clone = queue_handle.clone();
-        let serial_holder = Rc::clone(shared_serial);
-
-        platform.set_popup_creator(move || {
-            logger::info!("Popup creator called! Searching for pending popup...");
-
-            let serial = serial_holder.get();
-
-            for (idx, (popup_manager, layer_surface)) in
-                popup_managers.iter().zip(layer_surfaces.iter()).enumerate()
-            {
-                if popup_manager.has_pending_popup() {
-                    logger::info!("Found pending popup in output #{}", idx);
-
-                    let popup_surface = popup_manager
-                        .create_pending_popup(&queue_handle_clone, layer_surface, serial)
-                        .map_err(|e| {
-                            PlatformError::Other(format!("Failed to create popup: {e}"))
-                        })?;
-
-                    logger::info!("Popup created successfully for output #{}", idx);
-                    return Ok(popup_surface as Rc<dyn WindowAdapter>);
-                }
-            }
-
-            Err(PlatformError::Other(
-                "No pending popup request found in any output".into(),
-            ))
-        });
     }
 
     pub(crate) fn initialize_renderer(
@@ -691,9 +573,6 @@ impl WaylandShellSystem {
             update_timers_and_animations();
 
             self.state.render_all_dirty()?;
-            if let Some(lock_manager) = self.state.lock_manager() {
-                lock_manager.render_all_dirty()?;
-            }
         }
 
         logger::info!("Initial configuration complete, requesting final render");
@@ -702,27 +581,42 @@ impl WaylandShellSystem {
         }
         update_timers_and_animations();
         self.state.render_all_dirty()?;
-        if let Some(lock_manager) = self.state.lock_manager() {
-            lock_manager.render_all_dirty()?;
-        }
         self.connection
             .flush()
             .map_err(|e| LayerShikaError::WaylandProtocol { source: e })?;
 
         self.setup_wayland_event_source()?;
 
-        let event_queue = &mut self.event_queue;
-        let connection = &self.connection;
-
-        self.event_loop
-            .run(None, &mut self.state, move |shared_data| {
-                if let Err(e) = Self::process_events(connection, event_queue, shared_data) {
-                    logger::error!("Error processing events: {e}");
+        // Own loop instead of `run(None, ..)`: while Slint is animating, the loop must
+        // not sleep (see slint::platform), otherwise an animation stalls after the
+        // first frame. It then wakes up at roughly the frame rate, otherwise only on events.
+        loop {
+            let animating = self.animations_running();
+            let timeout = animating.then_some(ANIMATION_FRAME);
+            self.event_loop
+                .dispatch(timeout, &mut self.state)
+                .map_err(|e| EventLoopError::Execution { source: e })?;
+            if animating {
+                // A running animation does not mark the window as dirty by itself;
+                // without this only the end result would be drawn, not the frames in between.
+                for surface in self.state.all_outputs() {
+                    RenderableWindow::request_redraw(surface.window().as_ref());
                 }
-            })
-            .map_err(|e| EventLoopError::Execution { source: e })?;
+            }
+            if let Err(e) =
+                Self::process_events(&self.connection, &mut self.event_queue, &mut self.state)
+            {
+                logger::error!("Error processing events: {e}");
+            }
+        }
+    }
 
-        Ok(())
+    fn animations_running(&self) -> bool {
+        // The animation driver is global, any window will do.
+        self.state
+            .all_outputs()
+            .next()
+            .is_some_and(|surface| surface.window().has_active_animations())
     }
 
     fn setup_wayland_event_source(&self) -> Result<()> {
@@ -747,18 +641,19 @@ impl WaylandShellSystem {
         shared_data: &mut AppState,
     ) -> Result<()> {
         if let Some(guard) = event_queue.prepare_read() {
-            guard
-                .read()
-                .map_err(|e| LayerShikaError::WaylandProtocol { source: e })?;
+            // WouldBlock: the loop was woken by another source (timer, channel),
+            // not by Wayland. Not an error, otherwise nothing gets rendered below.
+            match guard.read() {
+                Ok(_) => {}
+                Err(WaylandError::Io(e)) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => return Err(LayerShikaError::WaylandProtocol { source: e }),
+            }
         }
 
-        event_queue.dispatch_pending(shared_data)?;
-
+        // Advance the clock before the handlers so animations started there begin now.
         update_timers_and_animations();
 
-        if let Some(lock_manager) = shared_data.lock_manager_mut() {
-            lock_manager.initialize_pending_components()?;
-        }
+        event_queue.dispatch_pending(shared_data)?;
 
         for surface in shared_data.all_outputs() {
             surface
@@ -767,18 +662,6 @@ impl WaylandShellSystem {
                 .map_err(|e| RenderingError::Operation {
                     message: e.to_string(),
                 })?;
-
-            if let Some(popup_manager) = surface.popup_manager() {
-                popup_manager
-                    .render_popups()
-                    .map_err(|e| RenderingError::Operation {
-                        message: e.to_string(),
-                    })?;
-            }
-        }
-
-        if let Some(lock_manager) = shared_data.lock_manager() {
-            lock_manager.render_all_dirty()?;
         }
 
         connection
@@ -865,65 +748,6 @@ impl WaylandSystemOps for WaylandShellSystem {
 
     fn despawn_surface(&mut self, name: &str) -> Result<()> {
         WaylandShellSystem::despawn_surface(self, name)
-    }
-
-    fn set_compilation_result(&mut self, compilation_result: Rc<CompilationResult>) {
-        self.state.set_compilation_result(compilation_result);
-    }
-
-    fn activate_session_lock(&mut self, component_name: &str, config: LockConfig) -> Result<()> {
-        self.state.activate_session_lock(component_name, config)
-    }
-
-    fn deactivate_session_lock(&mut self) -> Result<()> {
-        self.state.deactivate_session_lock()
-    }
-
-    fn is_session_lock_available(&self) -> bool {
-        self.state.is_session_lock_available()
-    }
-
-    fn session_lock_state(&self) -> Option<LockState> {
-        self.state.current_lock_state()
-    }
-
-    fn register_session_lock_callback(
-        &mut self,
-        callback_name: &str,
-        handler: Rc<dyn Fn(&[slint_interpreter::Value]) -> slint_interpreter::Value>,
-    ) {
-        self.state
-            .register_session_lock_callback(callback_name, handler);
-    }
-
-    fn register_session_lock_callback_with_filter(
-        &mut self,
-        callback_name: &str,
-        handler: Rc<dyn Fn(&[slint_interpreter::Value]) -> slint_interpreter::Value>,
-        filter: OutputFilter,
-    ) {
-        self.state
-            .register_session_lock_callback_with_filter(callback_name, handler, filter);
-    }
-
-    fn register_session_lock_property_operation(
-        &mut self,
-        property_operation: LockPropertyOperation,
-    ) {
-        self.state
-            .register_session_lock_property_operation(property_operation);
-    }
-
-    fn session_lock_component_name(&self) -> Option<String> {
-        self.state.session_lock_component_name()
-    }
-
-    fn iter_lock_surfaces(&self, f: &mut dyn FnMut(OutputHandle, &ComponentInstance)) {
-        self.state.iter_lock_surfaces(f);
-    }
-
-    fn count_lock_surfaces(&self) -> usize {
-        self.state.count_lock_surfaces()
     }
 
     fn app_state(&self) -> &AppState {

@@ -1,45 +1,24 @@
-use std::cell::Cell;
 use std::rc::Rc;
 
 use layer_shika_adapters::platform::calloop::channel;
-use layer_shika_adapters::platform::slint::ComponentHandle;
-use layer_shika_adapters::platform::slint_interpreter::{
-    CompilationResult, ComponentDefinition, ComponentInstance, Value,
-};
-use layer_shika_adapters::{AppState, PopupManager, SurfaceState};
+use layer_shika_adapters::platform::slint_interpreter::{CompilationResult, ComponentInstance};
+use layer_shika_adapters::{AppState, SurfaceState};
 use layer_shika_domain::config::SurfaceConfig;
 use layer_shika_domain::entities::output_registry::OutputRegistry;
 use layer_shika_domain::errors::DomainError;
 use layer_shika_domain::prelude::{
     AnchorEdges, KeyboardInteractivity, Layer, Margins, OutputPolicy, ScaleFactor,
 };
-use layer_shika_domain::value_objects::dimensions::{PopupDimensions, SurfaceDimension};
-use layer_shika_domain::value_objects::handle::{PopupHandle, SurfaceHandle};
-use layer_shika_domain::value_objects::lock_config::LockConfig;
+use layer_shika_domain::value_objects::dimensions::SurfaceDimension;
+use layer_shika_domain::value_objects::handle::SurfaceHandle;
 use layer_shika_domain::value_objects::output_handle::OutputHandle;
 use layer_shika_domain::value_objects::output_info::OutputInfo;
-use layer_shika_domain::value_objects::popup_config::PopupConfig;
-use layer_shika_domain::value_objects::popup_position::PopupPosition;
-use layer_shika_domain::value_objects::popup_size::PopupSize;
 use layer_shika_domain::value_objects::surface_instance_id::SurfaceInstanceId;
 use smithay_client_toolkit::reexports::client::protocol::wl_region::WlRegion;
 
 use crate::event_loop::FromAppState;
 use crate::layer_surface::LayerSurfaceHandle;
-use crate::{Error, Result, logger};
-
-pub enum PopupCommand {
-    Show {
-        handle: PopupHandle,
-        config: PopupConfig,
-    },
-    Close(PopupHandle),
-    Resize {
-        handle: PopupHandle,
-        width: f32,
-        height: f32,
-    },
-}
+use crate::{Error, Result};
 
 #[derive(Debug, Clone)]
 pub enum SurfaceTarget {
@@ -96,18 +75,8 @@ pub enum SurfaceCommand {
     },
 }
 
-pub enum SessionLockCommand {
-    Activate {
-        component_name: String,
-        config: LockConfig,
-    },
-    Deactivate,
-}
-
 pub enum ShellCommand {
-    Popup(PopupCommand),
     Surface(SurfaceCommand),
-    SessionLock(SessionLockCommand),
     Render,
 }
 
@@ -181,27 +150,6 @@ impl CallbackContext {
         self.control
             .surface_by_name_and_output(&self.surface_name, self.output_handle())
     }
-
-    #[must_use]
-    pub fn popups(&self) -> crate::PopupShell {
-        self.control.popups()
-    }
-
-    /// Closes a specific popup by its handle
-    ///
-    /// Convenience method that forwards to the underlying `ShellControl`.
-    /// See [`ShellControl::close_popup`] for full documentation.
-    pub fn close_popup(&self, handle: PopupHandle) -> Result<()> {
-        self.control.close_popup(handle)
-    }
-
-    /// Resizes a popup to the specified dimensions
-    ///
-    /// Convenience method that forwards to the underlying `ShellControl`.
-    /// See [`ShellControl::resize_popup`] for full documentation.
-    pub fn resize_popup(&self, handle: PopupHandle, width: f32, height: f32) -> Result<()> {
-        self.control.resize_popup(handle, width, height)
-    }
 }
 
 /// Handle for runtime control of shell operations
@@ -215,58 +163,6 @@ pub struct ShellControl {
 impl ShellControl {
     pub fn new(sender: channel::Sender<ShellCommand>) -> Self {
         Self { sender }
-    }
-
-    #[must_use]
-    pub fn popups(&self) -> crate::PopupShell {
-        crate::PopupShell::new(self.sender.clone())
-    }
-
-    /// Closes a specific popup by its handle
-    ///
-    /// Use this when you need to close a specific popup that you opened previously.
-    /// The handle is returned by [`crate::PopupShell::show`].
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // Store handle when showing popup
-    /// let handle = context.popups().builder("MenuPopup").show()?;
-    ///
-    /// // Later, close it
-    /// control.close_popup(handle)?;
-    /// ```
-    pub fn close_popup(&self, handle: PopupHandle) -> Result<()> {
-        self.sender
-            .send(ShellCommand::Popup(PopupCommand::Close(handle)))
-            .map_err(|_| Error::Domain(DomainError::ChannelClosed))
-    }
-
-    /// Resizes a popup to the specified dimensions
-    ///
-    /// Dynamically changes the size of an active popup. This is typically used
-    /// in response to content changes or user interaction.
-    ///
-    /// For automatic content-based sizing, use `PopupSize::Content` with the
-    /// `resize_on` callback configuration in [`PopupConfig`].
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// shell.on("Main", "expand_menu", |control| {
-    ///     // Assuming we have the popup handle stored somewhere
-    ///     control.resize_popup(menu_handle, 400.0, 600.0)?;
-    ///     Value::Void
-    /// });
-    /// ```
-    pub fn resize_popup(&self, handle: PopupHandle, width: f32, height: f32) -> Result<()> {
-        self.sender
-            .send(ShellCommand::Popup(PopupCommand::Resize {
-                handle,
-                width,
-                height,
-            }))
-            .map_err(|_| Error::Domain(DomainError::ChannelClosed))
     }
 
     /// Requests a redraw of all surfaces
@@ -562,36 +458,6 @@ impl<'a> FromAppState<'a> for EventDispatchContext<'a> {
     }
 }
 
-fn extract_dimensions_from_callback(args: &[Value]) -> PopupDimensions {
-    let defaults = PopupDimensions::default();
-    PopupDimensions::new(
-        args.first()
-            .and_then(|v| v.clone().try_into().ok())
-            .unwrap_or(defaults.width),
-        args.get(1)
-            .and_then(|v| v.clone().try_into().ok())
-            .unwrap_or(defaults.height),
-    )
-}
-
-fn initial_dimensions_from_size(size: &PopupSize) -> (f32, f32) {
-    match *size {
-        PopupSize::Fixed { width, height } | PopupSize::Minimum { width, height } => {
-            (width, height)
-        }
-        PopupSize::Range {
-            min_width,
-            min_height,
-            ..
-        } => (min_width, min_height),
-        PopupSize::Content | PopupSize::Maximum { .. } | PopupSize::MatchParent => {
-            // Start with minimal size. Consumer app should register a callback to
-            // call resize_popup() with the desired dimensions.
-            (2.0, 2.0)
-        }
-    }
-}
-
 impl EventDispatchContext<'_> {
     pub(crate) fn surface_by_instance_mut(
         &mut self,
@@ -715,12 +581,6 @@ impl EventDispatchContext<'_> {
             .map(|(info, surface)| (info, surface.component_instance()))
     }
 
-    fn active_or_primary_output(&self) -> Option<&SurfaceState> {
-        self.app_state
-            .active_output()
-            .or_else(|| self.app_state.primary_output())
-    }
-
     /// Renders a new frame for all dirty surfaces
     pub fn render_frame_if_dirty(&mut self) -> Result<()> {
         for surface in self.app_state.all_outputs() {
@@ -729,317 +589,12 @@ impl EventDispatchContext<'_> {
         Ok(())
     }
 
-    /// Activates the session lock
-    pub(crate) fn activate_session_lock(
-        &mut self,
-        component_name: &str,
-        config: LockConfig,
-    ) -> Result<()> {
-        self.app_state
-            .activate_session_lock(component_name, config)
-            .map_err(Error::Adapter)
-    }
-
-    /// Deactivates the session lock
-    pub(crate) fn deactivate_session_lock(&mut self) -> Result<()> {
-        self.app_state
-            .deactivate_session_lock()
-            .map_err(Error::Adapter)
-    }
-
     /// Returns the compilation result if available
     #[must_use]
     pub fn compilation_result(&self) -> Option<Rc<CompilationResult>> {
         self.app_state
             .primary_output()
             .and_then(SurfaceState::compilation_result)
-    }
-
-    /// Shows a popup from a popup request
-    ///
-    /// Resize callbacks (if configured via `resize_on()`) will operate directly
-    /// on the popup manager for immediate updates.
-    #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-    pub fn show_popup(&mut self, handle: PopupHandle, config: &PopupConfig) -> Result<PopupHandle> {
-        logger::info!("show_popup called for component '{}'", config.component);
-
-        let compilation_result = self.compilation_result().ok_or_else(|| {
-            logger::error!("No compilation result available");
-            Error::Domain(DomainError::Configuration {
-                message: "No compilation result available for popup creation".to_string(),
-            })
-        })?;
-
-        logger::debug!(
-            "Got compilation result, looking for component '{}'",
-            config.component
-        );
-
-        let definition = compilation_result
-            .component(&config.component)
-            .ok_or_else(|| {
-                logger::error!(
-                    "Component '{}' not found in compilation result",
-                    config.component
-                );
-                Error::Domain(DomainError::ComponentNotFound {
-                    name: config.component.clone(),
-                })
-            })?;
-
-        logger::debug!("Found component definition for '{}'", config.component);
-
-        let is_using_active = self.app_state.active_output().is_some();
-        let active_surface = self.active_or_primary_output().ok_or_else(|| {
-            logger::error!("No active or primary output available");
-            Error::Domain(DomainError::OutputNotFound {
-                message: "No active or primary output available".to_string(),
-            })
-        })?;
-
-        logger::info!(
-            "Creating popup on {} output",
-            if is_using_active { "active" } else { "primary" }
-        );
-
-        let popup_manager = active_surface.popup_manager().ok_or_else(|| {
-            Error::Domain(DomainError::SurfaceNotFound {
-                message: "No popup manager available".to_string(),
-            })
-        })?;
-
-        // For content-based sizing, we need to query the component's preferred size first
-        let initial_dimensions = initial_dimensions_from_size(&config.size);
-        let mut resolved_position = config.position.clone();
-        if let PopupPosition::Cursor { offset } = config.position {
-            let cursor_pos = active_surface.current_pointer_position();
-            resolved_position = PopupPosition::Absolute {
-                x: cursor_pos.x + offset.x,
-                y: cursor_pos.y + offset.y,
-            };
-        }
-
-        logger::debug!(
-            "Creating popup for '{}' with dimensions {}x{} at position {:?}",
-            config.component,
-            initial_dimensions.0,
-            initial_dimensions.1,
-            resolved_position
-        );
-
-        let resolved_config = PopupConfig {
-            component: config.component.clone(),
-            position: resolved_position,
-            size: config.size.clone(),
-            behavior: config.behavior.clone(),
-            output: config.output.clone(),
-            parent: config.parent,
-            z_index: config.z_index,
-            close_callback: config.close_callback.clone(),
-            resize_callback: config.resize_callback.clone(),
-        };
-
-        popup_manager.request_popup(
-            handle,
-            resolved_config,
-            initial_dimensions.0,
-            initial_dimensions.1,
-        );
-
-        let (instance, popup_key_cell) =
-            Self::create_popup_instance(&definition, &popup_manager, config)?;
-
-        popup_key_cell.set(handle.key());
-
-        if let Some(popup_surface) = popup_manager.get_popup_window(handle.key()) {
-            popup_surface.set_component_instance(instance);
-        } else {
-            return Err(Error::Domain(DomainError::SurfaceNotFound {
-                message: "Popup window not found after creation".to_string(),
-            }));
-        }
-
-        Ok(handle)
-    }
-
-    /// Closes a popup by its handle
-    pub fn close_popup(&mut self, handle: PopupHandle) -> Result<()> {
-        if let Some(active_surface) = self.active_or_primary_output() {
-            if let Some(popup_manager) = active_surface.popup_manager() {
-                popup_manager.close(handle)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Resizes a popup to the specified dimensions
-    pub fn resize_popup(&mut self, handle: PopupHandle, width: f32, height: f32) -> Result<()> {
-        let active_surface = self.active_or_primary_output().ok_or_else(|| {
-            Error::Domain(DomainError::OutputNotFound {
-                message: "No active or primary output available".to_string(),
-            })
-        })?;
-
-        let popup_manager = active_surface.popup_manager().ok_or_else(|| {
-            Error::Domain(DomainError::SurfaceNotFound {
-                message: "No popup manager available".to_string(),
-            })
-        })?;
-
-        if let Some(popup_surface) = popup_manager.get_popup_window(handle.key()) {
-            let size_changed = popup_surface.request_resize(width, height);
-
-            if size_changed {
-                #[allow(clippy::cast_possible_truncation)]
-                #[allow(clippy::cast_possible_wrap)]
-                let logical_width = width as i32;
-                #[allow(clippy::cast_possible_truncation)]
-                #[allow(clippy::cast_possible_wrap)]
-                let logical_height = height as i32;
-
-                popup_manager.update_popup_viewport(handle.key(), logical_width, logical_height);
-                popup_manager.commit_popup_surface(handle.key());
-                logger::debug!(
-                    "Updated popup viewport to logical size: {}x{} (from resize to {}x{})",
-                    logical_width,
-                    logical_height,
-                    width,
-                    height
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    fn create_popup_instance(
-        definition: &ComponentDefinition,
-        popup_manager: &Rc<PopupManager>,
-        config: &PopupConfig,
-    ) -> Result<(ComponentInstance, Rc<Cell<usize>>)> {
-        let instance = definition.create().map_err(|e| {
-            Error::Domain(DomainError::Configuration {
-                message: format!("Failed to create popup instance: {}", e),
-            })
-        })?;
-
-        let popup_key_cell = Rc::new(Cell::new(0));
-
-        Self::register_popup_callbacks(&instance, popup_manager, &popup_key_cell, config)?;
-
-        instance.show().map_err(|e| {
-            Error::Domain(DomainError::Configuration {
-                message: format!("Failed to show popup instance: {}", e),
-            })
-        })?;
-
-        Ok((instance, popup_key_cell))
-    }
-
-    fn register_popup_callbacks(
-        instance: &ComponentInstance,
-        popup_manager: &Rc<PopupManager>,
-        popup_key_cell: &Rc<Cell<usize>>,
-        config: &PopupConfig,
-    ) -> Result<()> {
-        if let Some(close_callback_name) = &config.close_callback {
-            Self::register_close_callback(
-                instance,
-                popup_manager,
-                popup_key_cell,
-                close_callback_name,
-            )?;
-        }
-
-        if let Some(resize_callback_name) = &config.resize_callback {
-            Self::register_resize_direct(
-                instance,
-                popup_manager,
-                popup_key_cell,
-                resize_callback_name,
-            )?;
-        }
-
-        Ok(())
-    }
-
-    fn register_close_callback(
-        instance: &ComponentInstance,
-        popup_manager: &Rc<PopupManager>,
-        popup_key_cell: &Rc<Cell<usize>>,
-        callback_name: &str,
-    ) -> Result<()> {
-        let popup_manager_weak = Rc::downgrade(popup_manager);
-        let key_cell = Rc::clone(popup_key_cell);
-        instance
-            .set_callback(callback_name, move |_| {
-                if let Some(popup_manager) = popup_manager_weak.upgrade() {
-                    let key = key_cell.get();
-                    popup_manager.close(PopupHandle::from_raw(key)).ok();
-                }
-                Value::Void
-            })
-            .map_err(|e| {
-                Error::Domain(DomainError::Configuration {
-                    message: format!("Failed to set '{}' callback: {}", callback_name, e),
-                })
-            })
-    }
-
-    fn register_resize_direct(
-        instance: &ComponentInstance,
-        popup_manager: &Rc<PopupManager>,
-        popup_key_cell: &Rc<Cell<usize>>,
-        callback_name: &str,
-    ) -> Result<()> {
-        let popup_manager_weak = Rc::downgrade(popup_manager);
-        let key_cell = Rc::clone(popup_key_cell);
-        instance
-            .set_callback(callback_name, move |args| {
-                let dimensions = extract_dimensions_from_callback(args);
-                let popup_key = key_cell.get();
-
-                logger::info!(
-                    "Resize callback invoked: {}x{} for key {}",
-                    dimensions.width,
-                    dimensions.height,
-                    popup_key
-                );
-
-                if let Some(popup_manager) = popup_manager_weak.upgrade() {
-                    if let Some(popup_surface) = popup_manager.get_popup_window(popup_key) {
-                        let size_changed = popup_surface.request_resize(dimensions.width, dimensions.height);
-
-                        if size_changed {
-                            #[allow(clippy::cast_possible_truncation)]
-                            #[allow(clippy::cast_possible_wrap)]
-                            let logical_width = dimensions.width as i32;
-                            #[allow(clippy::cast_possible_truncation)]
-                            #[allow(clippy::cast_possible_wrap)]
-                            let logical_height = dimensions.height as i32;
-
-                            popup_manager.update_popup_viewport(
-                                popup_key,
-                                logical_width,
-                                logical_height,
-                            );
-                            logger::debug!(
-                                "Updated popup viewport to logical size: {}x{} (from direct resize to {}x{})",
-                                logical_width,
-                                logical_height,
-                                dimensions.width,
-                                dimensions.height
-                            );
-                        }
-                    }
-                }
-                Value::Void
-            })
-            .map_err(|e| {
-                Error::Domain(DomainError::Configuration {
-                    message: format!("Failed to set '{}' callback: {}", callback_name, e),
-                })
-            })
     }
 
     pub fn configure_surface<F>(&mut self, name: &str, f: F) -> Result<()>

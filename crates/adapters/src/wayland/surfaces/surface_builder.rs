@@ -6,7 +6,7 @@ use slint::{
 };
 use slint_interpreter::{ComponentDefinition, CompilationResult};
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::ZwlrLayerSurfaceV1;
-use wayland_client::{protocol::{wl_pointer::WlPointer, wl_surface::WlSurface}, Connection};
+use wayland_client::{protocol::wl_surface::WlSurface, Connection};
 use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::WpFractionalScaleV1;
 use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
 use crate::errors::{LayerShikaError, Result};
@@ -32,7 +32,6 @@ pub struct SurfaceStateBuilder {
     pub viewport: Option<Rc<WpViewport>>,
     pub size: Option<PhysicalSize>,
     pub output_size: Option<PhysicalSize>,
-    pub pointer: Option<Rc<WlPointer>>,
     pub window: Option<Rc<FemtoVGWindow>>,
     pub connection: Option<Rc<Connection>>,
     pub scale_factor: f32,
@@ -68,12 +67,6 @@ impl SurfaceStateBuilder {
     #[must_use]
     pub const fn with_output_size(mut self, output_size: PhysicalSize) -> Self {
         self.output_size = Some(output_size);
-        self
-    }
-
-    #[must_use]
-    pub fn with_pointer(mut self, pointer: Rc<WlPointer>) -> Self {
-        self.pointer = Some(pointer);
         self
     }
 
@@ -165,7 +158,6 @@ impl Default for SurfaceStateBuilder {
             viewport: None,
             size: None,
             output_size: None,
-            pointer: None,
             window: None,
             connection: None,
             scale_factor: 1.0,

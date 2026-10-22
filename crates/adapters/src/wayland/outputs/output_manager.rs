@@ -6,9 +6,7 @@ use crate::{
         shell_adapter::WaylandShellSystem,
         surfaces::{
             app_state::AppState,
-            event_context::SharedPointerSerial,
             layer_surface::{SurfaceCtx, SurfaceSetupParams},
-            popup_manager::{PopupContext, PopupManager},
             surface_builder::SurfaceStateBuilder,
             surface_state::SurfaceState,
         },
@@ -22,7 +20,7 @@ use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::z
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use wayland_client::{
     backend::ObjectId,
-    protocol::{wl_compositor::WlCompositor, wl_output::WlOutput, wl_pointer::WlPointer},
+    protocol::{wl_compositor::WlCompositor, wl_output::WlOutput},
     Connection, Proxy, QueueHandle,
 };
 use wayland_protocols::{
@@ -38,9 +36,6 @@ pub struct OutputManagerContext {
     pub fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     pub viewporter: Option<WpViewporter>,
     pub render_factory: Rc<RenderContextFactory>,
-    pub popup_context: PopupContext,
-    pub pointer: Rc<WlPointer>,
-    pub shared_serial: Rc<SharedPointerSerial>,
     pub connection: Rc<Connection>,
 }
 
@@ -202,7 +197,6 @@ impl OutputManager {
             .with_width(self.config.width)
             .with_exclusive_zone(self.config.exclusive_zone)
             .with_connection(Rc::clone(self.context.connection()))
-            .with_pointer(Rc::clone(&self.context.pointer))
             .with_window(Rc::clone(&window));
 
         if let Some(fs) = &surface_ctx.fractional_scale {
@@ -213,18 +207,10 @@ impl OutputManager {
             builder = builder.with_viewport(Rc::clone(vp));
         }
 
-        let mut window_state =
+        let window_state =
             SurfaceState::new(builder).map_err(|e| LayerShikaError::WindowConfiguration {
                 message: e.to_string(),
             })?;
-
-        let popup_manager = Rc::new(PopupManager::new(
-            self.context.popup_context.clone(),
-            Rc::clone(window_state.display_metrics()),
-        ));
-
-        window_state.set_popup_manager(Rc::clone(&popup_manager));
-        window_state.set_shared_pointer_serial(Rc::clone(&self.context.shared_serial));
 
         Ok((window_state, main_surface_id))
     }

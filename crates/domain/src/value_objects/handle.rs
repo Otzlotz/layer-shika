@@ -32,14 +32,11 @@ impl Hash for HandleId {
 pub struct Output;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Popup;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Surface;
 
 /// Type-safe unique identifier for runtime resources
 ///
-/// Used as `OutputHandle`, `PopupHandle`, or `SurfaceHandle` to identify
+/// Used as `OutputHandle` or `SurfaceHandle` to identify
 /// specific instances of those resources.
 pub struct Handle<T> {
     id: HandleId,
@@ -107,16 +104,7 @@ impl<T> Hash for Handle<T> {
     }
 }
 
-impl Handle<Popup> {
-    #[must_use]
-    pub const fn key(self) -> usize {
-        self.id()
-    }
-}
-
 /// Unique identifier for an output (monitor)
 pub type OutputHandle = Handle<Output>;
-/// Unique identifier for a popup window
-pub type PopupHandle = Handle<Popup>;
 /// Unique identifier for a layer surface
 pub type SurfaceHandle = Handle<Surface>;

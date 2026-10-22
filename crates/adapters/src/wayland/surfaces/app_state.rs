@@ -5,41 +5,27 @@ use std::rc::Rc;
 
 use layer_shika_domain::entities::output_registry::OutputRegistry;
 use layer_shika_domain::value_objects::handle::SurfaceHandle;
-use layer_shika_domain::value_objects::lock_config::LockConfig;
-use layer_shika_domain::value_objects::lock_state::LockState;
 use layer_shika_domain::value_objects::output_handle::OutputHandle;
 use layer_shika_domain::value_objects::output_info::OutputInfo;
-use slint_interpreter::{CompilationResult, ComponentDefinition, Value};
-use wayland_client::Proxy;
 use wayland_client::backend::ObjectId;
 use wayland_client::protocol::wl_keyboard;
-use wayland_client::protocol::wl_output::WlOutput;
 use wayland_client::protocol::wl_region::WlRegion;
+use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::WlSurface;
+use wayland_client::{Connection, Proxy, QueueHandle};
 use xkbcommon::xkb;
 
-use super::event_context::SharedPointerSerial;
 use super::keyboard_state::KeyboardState;
 use super::surface_state::SurfaceState;
-use crate::errors::{LayerShikaError, RenderingError, Result};
-use crate::rendering::egl::context_factory::RenderContextFactory;
+use crate::errors::{RenderingError, Result};
 use crate::rendering::femtovg::renderable_window::RenderableWindow;
-use crate::rendering::slint_integration::platform::CustomSlintPlatform;
 use crate::wayland::globals::context::GlobalContext;
 use crate::wayland::input::KeyboardInputState;
 use crate::wayland::managed_proxies::{ManagedWlKeyboard, ManagedWlPointer};
 use crate::wayland::outputs::{OutputManager, OutputMapping};
 use crate::wayland::rendering::RenderableSet;
-use crate::wayland::session_lock::lock_context::SessionLockContext;
-use crate::wayland::session_lock::manager::callbacks::{
-    create_lock_callback, create_lock_callback_with_output_filter,
-};
-use crate::wayland::session_lock::{
-    LockCallback, LockPropertyOperation, OutputFilter, SessionLockManager,
-};
 
 pub type PerOutputSurface = SurfaceState;
-type SessionLockCallback = Rc<dyn Fn(&[Value]) -> Value>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShellSurfaceKey {
@@ -58,309 +44,54 @@ impl ShellSurfaceKey {
 
 pub struct AppState {
     global_context: Option<Rc<GlobalContext>>,
-    known_outputs: Vec<WlOutput>,
-    slint_platform: Option<Rc<CustomSlintPlatform>>,
-    compilation_result: Option<Rc<CompilationResult>>,
     output_registry: OutputRegistry,
     output_mapping: OutputMapping,
     surfaces: HashMap<ShellSurfaceKey, PerOutputSurface>,
     surface_to_key: HashMap<ObjectId, ShellSurfaceKey>,
     surface_handle_to_name: HashMap<SurfaceHandle, String>,
-    _pointer: ManagedWlPointer,
-    _keyboard: ManagedWlKeyboard,
-    shared_pointer_serial: Rc<SharedPointerSerial>,
+    /// Only present while the seat reports the capability.
+    pointer: Option<ManagedWlPointer>,
+    keyboard: Option<ManagedWlKeyboard>,
     output_manager: Option<Rc<RefCell<OutputManager>>>,
     registry_name_to_output_id: HashMap<u32, ObjectId>,
     active_surface_key: Option<ShellSurfaceKey>,
     keyboard_focus_key: Option<ShellSurfaceKey>,
     keyboard_input_state: KeyboardInputState,
     keyboard_state: KeyboardState,
-    lock_manager: Option<SessionLockManager>,
-    lock_callbacks: Vec<LockCallback>,
-    lock_property_operations: Vec<LockPropertyOperation>,
     queue_handle: Option<wayland_client::QueueHandle<AppState>>,
+    /// Latest current mode per output. Mode events can arrive before the surfaces
+    /// are created (output prefetch); the size is then applied later.
+    output_modes: HashMap<ObjectId, (i32, i32)>,
 }
 
 impl AppState {
-    pub fn new(
-        pointer: ManagedWlPointer,
-        keyboard: ManagedWlKeyboard,
-        shared_serial: Rc<SharedPointerSerial>,
-    ) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             global_context: None,
-            known_outputs: Vec::new(),
-            slint_platform: None,
-            compilation_result: None,
             output_registry: OutputRegistry::new(),
             output_mapping: OutputMapping::new(),
             surfaces: HashMap::new(),
             surface_to_key: HashMap::new(),
             surface_handle_to_name: HashMap::new(),
-            _pointer: pointer,
-            _keyboard: keyboard,
-            shared_pointer_serial: shared_serial,
+            pointer: None,
+            keyboard: None,
             output_manager: None,
             registry_name_to_output_id: HashMap::new(),
             active_surface_key: None,
             keyboard_focus_key: None,
             keyboard_input_state: KeyboardInputState::new(),
             keyboard_state: KeyboardState::new(),
-            lock_manager: None,
-            lock_callbacks: Vec::new(),
-            lock_property_operations: Vec::new(),
             queue_handle: None,
+            output_modes: HashMap::new(),
         }
     }
 
     pub fn set_global_context(&mut self, context: Rc<GlobalContext>) {
-        self.known_outputs.clone_from(&context.outputs);
         self.global_context = Some(context);
-    }
-
-    pub fn set_slint_platform(&mut self, platform: Rc<CustomSlintPlatform>) {
-        self.slint_platform = Some(platform);
-    }
-
-    pub fn set_compilation_result(&mut self, compilation_result: Rc<CompilationResult>) {
-        self.compilation_result = Some(compilation_result);
     }
 
     pub fn set_queue_handle(&mut self, queue_handle: wayland_client::QueueHandle<AppState>) {
         self.queue_handle = Some(queue_handle);
-    }
-
-    pub fn lock_manager(&self) -> Option<&SessionLockManager> {
-        self.lock_manager.as_ref()
-    }
-
-    pub fn lock_manager_mut(&mut self) -> Option<&mut SessionLockManager> {
-        self.lock_manager.as_mut()
-    }
-
-    pub fn clear_lock_manager(&mut self) {
-        self.lock_manager = None;
-    }
-
-    pub fn is_session_lock_available(&self) -> bool {
-        self.global_context
-            .as_ref()
-            .and_then(|ctx| ctx.session_lock_manager.as_ref())
-            .is_some()
-    }
-
-    pub fn current_lock_state(&self) -> Option<LockState> {
-        self.lock_manager.as_ref().map(SessionLockManager::state)
-    }
-
-    pub fn register_session_lock_callback(
-        &mut self,
-        callback_name: impl Into<String>,
-        handler: SessionLockCallback,
-    ) {
-        let callback = create_lock_callback(callback_name, handler);
-        if let Some(manager) = self.lock_manager.as_mut() {
-            manager.register_callback(callback.clone());
-        }
-        self.lock_callbacks.push(callback);
-    }
-
-    pub fn register_session_lock_callback_with_filter(
-        &mut self,
-        callback_name: impl Into<String>,
-        handler: SessionLockCallback,
-        filter: OutputFilter,
-    ) {
-        let callback = create_lock_callback_with_output_filter(
-            callback_name,
-            handler,
-            move |component_name, output_handle, output_info, primary, active| {
-                filter(component_name, output_handle, output_info, primary, active)
-            },
-        );
-        if let Some(manager) = self.lock_manager.as_mut() {
-            manager.register_callback(callback.clone());
-        }
-        self.lock_callbacks.push(callback);
-    }
-
-    pub fn register_session_lock_property_operation(
-        &mut self,
-        property_operation: LockPropertyOperation,
-    ) {
-        if let Some(manager) = self.lock_manager.as_mut() {
-            manager.register_property_operation(property_operation.clone());
-        }
-        self.lock_property_operations.push(property_operation);
-    }
-
-    pub fn activate_session_lock(
-        &mut self,
-        component_name: &str,
-        config: LockConfig,
-    ) -> Result<()> {
-        if self.lock_manager.is_some() {
-            return Err(LayerShikaError::InvalidInput {
-                message: "Session lock already active".to_string(),
-            });
-        }
-
-        let queue_handle =
-            self.queue_handle
-                .as_ref()
-                .ok_or_else(|| LayerShikaError::InvalidInput {
-                    message: "Queue handle not initialized".to_string(),
-                })?;
-
-        let context = self.create_lock_context()?;
-        let (definition, compilation_result) = self.resolve_lock_component(component_name)?;
-        let platform =
-            self.slint_platform
-                .as_ref()
-                .ok_or_else(|| LayerShikaError::InvalidInput {
-                    message: "Slint platform not initialized".to_string(),
-                })?;
-        let mut manager = SessionLockManager::new(
-            context,
-            definition,
-            compilation_result,
-            Rc::clone(platform),
-            config,
-        );
-        for callback in self.lock_callbacks.iter().cloned() {
-            manager.register_callback(callback);
-        }
-        for property_op in self.lock_property_operations.iter().cloned() {
-            manager.register_property_operation(property_op);
-        }
-
-        let outputs = self.collect_session_lock_outputs();
-        manager.activate(outputs, queue_handle)?;
-
-        self.lock_manager = Some(manager);
-        Ok(())
-    }
-
-    pub fn deactivate_session_lock(&mut self) -> Result<()> {
-        let Some(mut manager) = self.lock_manager.take() else {
-            return Err(LayerShikaError::InvalidInput {
-                message: "No session lock active".to_string(),
-            });
-        };
-
-        manager.deactivate()?;
-        Ok(())
-    }
-
-    pub fn session_lock_component_name(&self) -> Option<String> {
-        self.lock_manager
-            .as_ref()
-            .map(|manager| manager.component_name().name().to_string())
-    }
-
-    pub fn iter_lock_surfaces(
-        &self,
-        f: &mut dyn FnMut(OutputHandle, &slint_interpreter::ComponentInstance),
-    ) {
-        if let Some(manager) = self.lock_manager.as_ref() {
-            manager.iter_lock_surfaces(&mut |output_id, component| {
-                if let Some(handle) = self.output_mapping.get(output_id) {
-                    f(handle, component);
-                }
-            });
-        }
-    }
-
-    pub fn count_lock_surfaces(&self) -> usize {
-        self.lock_manager
-            .as_ref()
-            .map_or(0, SessionLockManager::count_lock_surfaces)
-    }
-
-    fn resolve_lock_component(
-        &self,
-        component_name: &str,
-    ) -> Result<(ComponentDefinition, Option<Rc<CompilationResult>>)> {
-        let compilation_result = self
-            .compilation_result
-            .clone()
-            .or_else(|| {
-                self.primary_output()
-                    .and_then(SurfaceState::compilation_result)
-            })
-            .ok_or_else(|| LayerShikaError::InvalidInput {
-                message: "No compilation result available for session lock".to_string(),
-            })?;
-
-        let definition = compilation_result
-            .component(component_name)
-            .ok_or_else(|| LayerShikaError::InvalidInput {
-                message: format!("Component '{component_name}' not found in compilation result"),
-            })?;
-
-        Ok((definition, Some(compilation_result)))
-    }
-
-    fn create_lock_context(&self) -> Result<Rc<SessionLockContext>> {
-        let Some(global_ctx) = self.global_context.as_ref() else {
-            return Err(LayerShikaError::InvalidInput {
-                message: "Global context not available for session lock".to_string(),
-            });
-        };
-
-        let Some(lock_manager) = global_ctx.session_lock_manager.as_ref() else {
-            return Err(LayerShikaError::InvalidInput {
-                message: "Session lock protocol not available".to_string(),
-            });
-        };
-
-        let render_factory =
-            RenderContextFactory::new(Rc::clone(&global_ctx.render_context_manager));
-
-        Ok(Rc::new(SessionLockContext::new(
-            global_ctx.compositor.clone(),
-            lock_manager.clone(),
-            global_ctx.seat.clone(),
-            global_ctx.fractional_scale_manager.clone(),
-            global_ctx.viewporter.clone(),
-            render_factory,
-        )))
-    }
-
-    fn collect_session_lock_outputs(&self) -> Vec<WlOutput> {
-        self.known_outputs.clone()
-    }
-
-    pub fn handle_output_added_for_lock(
-        &mut self,
-        output: &WlOutput,
-        queue_handle: &wayland_client::QueueHandle<AppState>,
-    ) -> Result<()> {
-        if !self
-            .known_outputs
-            .iter()
-            .any(|known| known.id() == output.id())
-        {
-            self.known_outputs.push(output.clone());
-        }
-
-        let Some(manager) = self.lock_manager.as_mut() else {
-            return Ok(());
-        };
-
-        if manager.state() == LockState::Locked {
-            manager.add_output(output, queue_handle)?;
-        }
-
-        Ok(())
-    }
-
-    pub fn handle_output_removed_for_lock(&mut self, output_id: &ObjectId) {
-        self.known_outputs
-            .retain(|output| output.id() != *output_id);
-        if let Some(manager) = self.lock_manager.as_mut() {
-            manager.remove_output(output_id);
-        }
     }
 
     pub fn set_output_manager(&mut self, manager: Rc<RefCell<OutputManager>>) {
@@ -389,8 +120,11 @@ impl AppState {
         surface_handle: SurfaceHandle,
         surface_name: &str,
         main_surface_id: ObjectId,
-        surface_state: PerOutputSurface,
+        mut surface_state: PerOutputSurface,
     ) {
+        if let Some(&(width, height)) = self.output_modes.get(output_id) {
+            surface_state.handle_output_mode(width, height);
+        }
         let handle = self.output_mapping.get(output_id).unwrap_or_else(|| {
             let h = self.output_mapping.insert(output_id.clone());
             let is_primary = self.output_registry.is_empty();
@@ -547,6 +281,10 @@ impl AppState {
             .map(|key| key.output_handle)
     }
 
+    pub fn set_output_mode(&mut self, output_id: &ObjectId, width: i32, height: i32) {
+        self.output_modes.insert(output_id.clone(), (width, height));
+    }
+
     pub fn get_handle_by_output_id(&self, output_id: &ObjectId) -> Option<OutputHandle> {
         self.output_mapping.get(output_id)
     }
@@ -634,8 +372,34 @@ impl AppState {
         self.surfaces.iter()
     }
 
-    pub const fn shared_pointer_serial(&self) -> &Rc<SharedPointerSerial> {
-        &self.shared_pointer_serial
+    /// Create or release pointer and keyboard to match the seat's capabilities.
+    /// Without a mouse or keyboard, `get_pointer`/`get_keyboard` must not be called;
+    /// wlroots compositors otherwise close the connection with a protocol error.
+    pub fn set_seat_capabilities(
+        &mut self,
+        seat: &WlSeat,
+        caps: wl_seat::Capability,
+        qh: &QueueHandle<Self>,
+        connection: &Connection,
+    ) {
+        let has_pointer = caps.contains(wl_seat::Capability::Pointer);
+        if has_pointer && self.pointer.is_none() {
+            let pointer = Rc::new(seat.get_pointer(qh, ()));
+            self.pointer = Some(ManagedWlPointer::new(pointer, Rc::new(connection.clone())));
+        } else if !has_pointer {
+            self.pointer = None;
+        }
+
+        let has_keyboard = caps.contains(wl_seat::Capability::Keyboard);
+        if has_keyboard && self.keyboard.is_none() {
+            let keyboard = Rc::new(seat.get_keyboard(qh, ()));
+            self.keyboard = Some(ManagedWlKeyboard::new(
+                keyboard,
+                Rc::new(connection.clone()),
+            ));
+        } else if !has_keyboard {
+            self.keyboard = None;
+        }
     }
 
     pub fn handle_keymap(&mut self, fd: BorrowedFd<'_>, size: u32) {
@@ -659,22 +423,8 @@ impl AppState {
     }
 
     pub fn handle_keyboard_enter(&mut self, _serial: u32, surface: &WlSurface, _keys: &[u8]) {
-        if let Some(manager) = self.lock_manager.as_mut() {
-            if manager.handle_keyboard_enter(surface) {
-                self.set_keyboard_focus(None);
-                return;
-            }
-        }
-
         let surface_id = surface.id();
         if let Some(key) = self.get_key_by_surface(&surface_id).cloned() {
-            self.keyboard_input_state
-                .set_focused_surface(Some(surface_id.clone()));
-            self.set_keyboard_focus(Some(key));
-            return;
-        }
-
-        if let Some(key) = self.get_key_by_popup(&surface_id).cloned() {
             self.keyboard_input_state
                 .set_focused_surface(Some(surface_id));
             self.set_keyboard_focus(Some(key));
@@ -682,12 +432,6 @@ impl AppState {
     }
 
     pub fn handle_keyboard_leave(&mut self, _serial: u32, surface: &WlSurface) {
-        if let Some(manager) = self.lock_manager.as_mut() {
-            if manager.handle_keyboard_leave(surface) {
-                return;
-            }
-        }
-
         let surface_id = surface.id();
         if self.keyboard_input_state.focused_surface_id() == Some(&surface_id) {
             self.keyboard_input_state.reset();
@@ -696,12 +440,6 @@ impl AppState {
     }
 
     pub fn handle_key(&mut self, _serial: u32, _time: u32, key: u32, state: wl_keyboard::KeyState) {
-        if let Some(manager) = self.lock_manager.as_mut() {
-            if manager.handle_keyboard_key(key, state, &mut self.keyboard_state) {
-                return;
-            }
-        }
-
         let Some(focus_key) = self.keyboard_focus_key.clone() else {
             return;
         };
@@ -737,44 +475,6 @@ impl AppState {
             self.output_registry.set_active(Some(k.output_handle));
         }
         self.keyboard_focus_key = key;
-    }
-
-    pub fn find_output_by_popup(&self, popup_surface_id: &ObjectId) -> Option<&PerOutputSurface> {
-        self.surfaces.values().find(|surface| {
-            surface
-                .popup_manager()
-                .as_ref()
-                .and_then(|pm| pm.find_by_surface(popup_surface_id))
-                .is_some()
-        })
-    }
-
-    pub fn find_output_by_popup_mut(
-        &mut self,
-        popup_surface_id: &ObjectId,
-    ) -> Option<&mut PerOutputSurface> {
-        self.surfaces.values_mut().find(|surface| {
-            surface
-                .popup_manager()
-                .as_ref()
-                .and_then(|pm| pm.find_by_surface(popup_surface_id))
-                .is_some()
-        })
-    }
-
-    pub fn get_key_by_popup(&self, popup_surface_id: &ObjectId) -> Option<&ShellSurfaceKey> {
-        self.surfaces.iter().find_map(|(key, surface)| {
-            surface
-                .popup_manager()
-                .as_ref()
-                .and_then(|pm| pm.find_by_surface(popup_surface_id))
-                .map(|_| key)
-        })
-    }
-
-    pub fn get_handle_by_popup(&self, popup_surface_id: &ObjectId) -> Option<OutputHandle> {
-        self.get_key_by_popup(popup_surface_id)
-            .map(|key| key.output_handle)
     }
 
     pub fn get_output_by_handle_mut(

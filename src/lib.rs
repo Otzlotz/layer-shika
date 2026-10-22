@@ -22,7 +22,7 @@
 //! The API is organized into conceptual facets:
 //!
 //! - [`shell`] – Main runtime and shell composition types
-//! - [`window`] – Surface configuration, layers, anchors, and popup types
+//! - [`window`] – Surface configuration, layers, and anchors
 //! - [`output`] – Output (monitor) info, geometry, and policies
 //! - [`event`] – Event loop handles and contexts
 //! - [`slint_integration`] – Slint framework re-exports and wrappers
@@ -142,12 +142,8 @@ pub use shell::{
     ShellRuntime, ShellSurfaceConfigHandler, Surface, SurfaceComponentConfig, SurfaceConfigBuilder,
     SurfaceDefinition, SurfaceInfo,
 };
-pub use slint_integration::{PopupWindow, slint, slint_interpreter};
-pub use window::{
-    Alignment, AnchorEdges, AnchorPoint, AnchorStrategy, ConstraintAdjustment,
-    KeyboardInteractivity, Layer, Offset, OutputTarget, PopupBehavior, PopupBuilder, PopupConfig,
-    PopupHandle, PopupPosition, PopupShell, PopupSize,
-};
+pub use slint_integration::{slint, slint_interpreter};
+pub use window::{AnchorEdges, KeyboardInteractivity, Layer};
 
 pub mod calloop {
     pub use layer_shika_composition::calloop::*;

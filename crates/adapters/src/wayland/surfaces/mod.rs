@@ -6,8 +6,6 @@ pub mod event_context;
 pub mod keyboard_state;
 pub mod layer_surface;
 pub(crate) mod pointer_utils;
-pub mod popup_manager;
-pub mod popup_surface;
 pub mod rendering_state;
 pub mod surface_builder;
 pub mod surface_renderer;
