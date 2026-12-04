@@ -10,10 +10,10 @@
   <a href="https://docs.rs/layer-shika/latest/layer_shika/"><img src="https://img.shields.io/docsrs/layer-shika" alt="docs.rs"></a>
 </p>
 
-> **Touchveil fork.** This fork carries the patches Touchveil needs (output names at startup,
-> output size, rendering without a Wayland event, animations, mouse and keyboard only when
-> present, no winit). Session lock (`ext-session-lock-v1`) and `xdg-popup` support, and their
-> examples, are removed here; the feature list below describes upstream.
+> [!IMPORTANT]
+> **This is Touchveil's fork of layer-shika**, not the main repository. For general use, take
+> layer-shika from [upstream](https://codeberg.org/waydeer/layer-shika). See
+> [About this fork](#about-this-fork) for what is different here.
 
 Oh deer! 🦌 You've stumbled upon `layer-shika`, a Rust library providing Wayland layer shell integration with Slint UI. Create overlay windows, status bars, panels, popups, and more, that integrate seamlessly with Wayland compositors.
 
@@ -98,3 +98,38 @@ Stay tuned!
 
 > [!TIP]
 > As the library is in a very early stage, it's recommended to open an issue to discuss ideas or proposed changes before submitting contributions. The project doesn't bite, it's not that kind of deer!
+
+## About this fork
+
+This fork exists for [Touchveil](https://github.com/Otzlotz/touchveil-ai), a touchscreen
+overlay for Hyprland. Touchveil's overlay draws its panel with Slint on a layer-shell surface
+through layer-shika, and it needs a few fixes and trims that are not in upstream (yet).
+Touchveil depends on this fork as a Git dependency pinned to a commit.
+
+It is upstream commit `0a68433` plus these changes:
+
+- **Output names at startup:** the `OutputPolicy` got no connector names at startup, so a
+  monitor could not be chosen by name. `prefetch_output_metadata()` now runs before the
+  surfaces are created.
+- **Output size:** because of that prefetch, the mode events arrived before any surface
+  existed and the surface stayed 1×1 pixel. The mode is now remembered and applied later.
+- **Rendering without a Wayland event:** if the event loop was woken by another source
+  (a channel or a timer), `process_events` returned on `WouldBlock` before rendering, so the
+  window showed the previous state. This affects anyone who uses channels or timers.
+- **Animations:** the event loop slept until the next event, so Slint animations jumped to
+  their end. During an animation it now redraws at the frame rate (~60 Hz), and Slint's
+  clock is advanced before every callback.
+- **Mouse and keyboard only when present:** `wl_pointer` and `wl_keyboard` were always
+  requested, which wlroots compositors (e.g. Sway) answer with a protocol error when the seat
+  has no such device. They are now created once the seat reports them and released when
+  they go away. A pointer shared between surfaces is no longer released for all of them when
+  one surface goes away (e.g. a monitor is unplugged).
+- **Without winit:** the Slint feature `backend-winit-wayland` is not needed, because
+  layer-shika brings its own platform, and it pulled in ~55 crates. Slint is now at least
+  1.18.1 and `wayland-backend` with `client_system` is listed directly.
+- **Without session lock and popups:** Touchveil uses neither `ext-session-lock-v1` nor
+  `xdg_popup`. Both are removed with their domain types, API and examples (~6,300 lines), so
+  a `PopupWindow` (also `ContextMenu`, `ComboBox`) in a `.slint` file does not work here.
+
+The feature list above describes upstream, including the parts removed here. Fixes that are
+useful to everyone, above all the `WouldBlock` one, are worth offering upstream.
