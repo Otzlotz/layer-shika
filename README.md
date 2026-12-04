@@ -10,6 +10,11 @@
   <a href="https://docs.rs/layer-shika/latest/layer_shika/"><img src="https://img.shields.io/docsrs/layer-shika" alt="docs.rs"></a>
 </p>
 
+> **Touchveil fork.** This fork carries the patches Touchveil needs (output names at startup,
+> output size, rendering without a Wayland event, animations, mouse and keyboard only when
+> present, no winit). Session lock (`ext-session-lock-v1`) and `xdg-popup` support, and their
+> examples, are removed here; the feature list below describes upstream.
+
 Oh deer! 🦌 You've stumbled upon `layer-shika`, a Rust library providing Wayland layer shell integration with Slint UI. Create overlay windows, status bars, panels, popups, and more, that integrate seamlessly with Wayland compositors.
 
 > [!CAUTION]
