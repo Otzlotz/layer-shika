@@ -3,7 +3,7 @@
 <div align="center">
   <h1 style="font-size: 5em;">🦌</h1>
   <p><i>"A cute library where Slint UIs grow antlers and become cute Wayland shells."</i></p>
-  <p><b><a href="https://codeberg.org/waydeer/layer-shika">Main repo</a> | <a href="https://git.dren.dog/waydeer/layer-shika">Mirror</a> | <a href="https://github.com/waydeerwm/layer-shika">Temp mirror (github)</a></b></p>
+  <p><b><a href="https://codeberg.org/waydeer/layer-shika">Upstream</a></b></p>
 </div>
 
 <p align="center">
