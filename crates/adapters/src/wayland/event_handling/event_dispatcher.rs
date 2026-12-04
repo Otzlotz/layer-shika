@@ -13,7 +13,6 @@ use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::{
 use wayland_client::backend::ObjectId;
 use wayland_client::WEnum;
 use wayland_client::{
-    Proxy,
     protocol::{
         wl_keyboard,
         wl_pointer,
@@ -22,11 +21,6 @@ use wayland_client::{
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_v1::WpFractionalScaleV1,
-};
-use wayland_protocols::xdg::shell::client::{
-    xdg_popup::XdgPopup,
-    xdg_surface::XdgSurface,
-    xdg_wm_base::XdgWmBase,
 };
 use xkbcommon::xkb;
 
@@ -221,59 +215,5 @@ impl SurfaceState {
         let scale_float = DisplayMetrics::scale_factor_from_120ths(scale);
         logger::info!("Fractional scale received: {scale_float} ({scale}x)");
         self.update_scale_for_fractional_scale_object(proxy, scale);
-    }
-
-    pub(crate) fn handle_xdg_popup_configure(
-        &mut self,
-        xdg_popup: &XdgPopup,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) {
-        logger::info!("XdgPopup Configure: position=({x}, {y}), size=({width}x{height})");
-
-        if let Some(popup_manager) = self.popup_manager() {
-            let popup_id = xdg_popup.id();
-            if let Some(handle) = popup_manager.find_by_xdg_popup(&popup_id) {
-                logger::info!(
-                    "Marking popup with handle {handle:?} as configured after XdgPopup::Configure"
-                );
-                popup_manager.mark_popup_configured(handle.key());
-                popup_manager.commit_popup_surface(handle.key());
-                popup_manager.mark_all_popups_dirty();
-            }
-        }
-    }
-
-    pub(crate) fn handle_xdg_popup_done(&mut self, xdg_popup: &XdgPopup) {
-        logger::info!("XdgPopup dismissed by compositor");
-        let popup_id = xdg_popup.id();
-        let popup_handle = self
-            .popup_manager()
-            .as_ref()
-            .and_then(|pm| pm.find_by_xdg_popup(&popup_id));
-
-        if let Some(handle) = popup_handle {
-            logger::info!("Destroying popup with handle {handle:?}");
-            if let Some(popup_manager) = self.popup_manager() {
-                let _result = popup_manager.close(handle);
-            }
-        }
-    }
-
-    pub(crate) fn handle_xdg_surface_configure(&mut self, xdg_surface: &XdgSurface, serial: u32) {
-        logger::info!("XdgSurface Configure received, sending ack with serial {serial}");
-        xdg_surface.ack_configure(serial);
-
-        if let Some(popup_manager) = self.popup_manager() {
-            logger::info!("Marking all popups as dirty after Configure");
-            popup_manager.mark_all_popups_dirty();
-        }
-    }
-
-    pub(crate) fn handle_xdg_wm_base_ping(xdg_wm_base: &XdgWmBase, serial: u32) {
-        logger::info!("XdgWmBase ping received, sending pong with serial {serial}");
-        xdg_wm_base.pong(serial);
     }
 }

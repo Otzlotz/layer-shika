@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
 use layer_shika_adapters::errors::EventLoopError;
 use layer_shika_adapters::platform::calloop::channel;
@@ -24,13 +24,12 @@ use spin_on::spin_on;
 
 use crate::event_loop::{EventLoopHandle, FromAppState};
 use crate::layer_surface::LayerSurfaceHandle;
-use crate::session_lock::{SessionLock, SessionLockBuilder};
 use crate::shell_config::{CompiledUiSource, ShellConfig};
 use crate::shell_runtime::ShellRuntime;
 use crate::surface_registry::{SurfaceDefinition, SurfaceEntry, SurfaceRegistry};
 use crate::system::{
-    CallbackContext, EventDispatchContext, PopupCommand, SessionLockCommand, ShellCommand,
-    ShellControl, SurfaceCommand, SurfaceTarget,
+    CallbackContext, EventDispatchContext, ShellCommand, ShellControl, SurfaceCommand,
+    SurfaceTarget,
 };
 use crate::value_conversion::IntoValue;
 use crate::{Error, Result, logger};
@@ -81,7 +80,6 @@ impl ShellBuilder {
     /// Builds the shell from the configured surfaces
     ///
     /// If no surfaces are configured, creates a minimal shell without layer surfaces.
-    /// This is useful for lock-only applications that don't need persistent UI surfaces.
     pub fn build(self) -> Result<Shell> {
         let surfaces = self.surfaces;
 
@@ -252,7 +250,7 @@ type OutputDisconnectedHandler = Box<dyn Fn(OutputHandle)>;
 /// Main runtime for managing Wayland layer-shell surfaces with Slint UI
 ///
 /// Manages surface lifecycle, event loop integration, and component instantiation.
-/// Supports multiple surfaces across monitors, dynamic spawning, and popup windows.
+/// Supports multiple surfaces across monitors and dynamic spawning.
 ///
 /// Create via `Shell::from_file()`, `from_source()`, or `from_compilation()`.
 pub struct Shell {
@@ -538,10 +536,6 @@ impl Shell {
         let inner = layer_shika_adapters::WaylandShellSystem::new_minimal()?;
         let inner_rc: Rc<RefCell<dyn WaylandSystemOps>> = Rc::new(RefCell::new(inner));
 
-        inner_rc
-            .borrow_mut()
-            .set_compilation_result(Rc::clone(&compilation_result));
-
         let (sender, receiver) = channel::channel();
 
         let registry = SurfaceRegistry::new();
@@ -564,8 +558,6 @@ impl Shell {
 
     fn setup_command_handler(&self, receiver: channel::Channel<ShellCommand>) -> Result<()> {
         let loop_handle = self.inner.borrow().event_loop_handle();
-        let control = self.control();
-        let system = Rc::downgrade(&self.inner);
 
         loop_handle
             .insert_source(receiver, move |event, (), app_state| {
@@ -573,14 +565,8 @@ impl Shell {
                     let mut ctx = crate::system::EventDispatchContext::from_app_state(app_state);
 
                     match command {
-                        ShellCommand::Popup(popup_cmd) => {
-                            Self::handle_popup_command(popup_cmd, &mut ctx, &control);
-                        }
                         ShellCommand::Surface(surface_cmd) => {
                             Self::handle_surface_command(surface_cmd, &mut ctx);
-                        }
-                        ShellCommand::SessionLock(lock_cmd) => {
-                            Self::handle_session_lock_command(&lock_cmd, &mut ctx, &system);
                         }
                         ShellCommand::Render => {
                             if let Err(e) = ctx.render_frame_if_dirty() {
@@ -600,62 +586,6 @@ impl Shell {
             })?;
 
         Ok(())
-    }
-
-    fn handle_popup_command(
-        command: PopupCommand,
-        ctx: &mut EventDispatchContext<'_>,
-        _control: &ShellControl,
-    ) {
-        match command {
-            PopupCommand::Show { handle, config } => {
-                if let Err(e) = ctx.show_popup(handle, &config) {
-                    logger::error!("Failed to show popup: {}", e);
-                }
-            }
-            PopupCommand::Close(handle) => {
-                if let Err(e) = ctx.close_popup(handle) {
-                    logger::error!("Failed to close popup: {}", e);
-                }
-            }
-            PopupCommand::Resize {
-                handle,
-                width,
-                height,
-            } => {
-                if let Err(e) = ctx.resize_popup(handle, width, height) {
-                    logger::error!("Failed to resize popup: {}", e);
-                }
-            }
-        }
-    }
-
-    fn handle_session_lock_command(
-        command: &SessionLockCommand,
-        ctx: &mut EventDispatchContext<'_>,
-        _system: &Weak<RefCell<dyn WaylandSystemOps>>,
-    ) {
-        match command {
-            SessionLockCommand::Activate {
-                component_name,
-                config,
-            } => {
-                logger::info!("Processing SessionLockCommand::Activate");
-                if let Err(e) = ctx.activate_session_lock(component_name, config.clone()) {
-                    logger::error!("Failed to activate session lock: {}", e);
-                } else {
-                    logger::info!("Session lock activated successfully");
-                }
-            }
-            SessionLockCommand::Deactivate => {
-                logger::info!("Processing SessionLockCommand::Deactivate");
-                if let Err(e) = ctx.deactivate_session_lock() {
-                    logger::error!("Failed to deactivate session lock: {}", e);
-                } else {
-                    logger::info!("Session lock deactivated successfully");
-                }
-            }
-        }
     }
 
     fn resolve_surface_target<'a>(
@@ -861,36 +791,6 @@ impl Shell {
     #[must_use]
     pub fn control(&self) -> ShellControl {
         ShellControl::new(self.command_sender.clone())
-    }
-
-    /// Access popup management API
-    #[must_use]
-    pub fn popups(&self) -> crate::PopupShell {
-        self.control().popups()
-    }
-
-    pub fn create_session_lock(&self, component: impl Into<String>) -> Result<SessionLock> {
-        self.create_session_lock_with_config(SessionLockBuilder::new(component))
-    }
-
-    pub fn create_session_lock_with_config(
-        &self,
-        builder: SessionLockBuilder,
-    ) -> Result<SessionLock> {
-        let component = builder.component_name().to_string();
-        if self.compilation_result.component(&component).is_none() {
-            return Err(Error::Domain(DomainError::ComponentNotFound {
-                name: component,
-            }));
-        }
-
-        if !self.inner.borrow().is_session_lock_available() {
-            return Err(Error::ProtocolNotAvailable {
-                protocol: "ext-session-lock-v1".to_string(),
-            });
-        }
-
-        Ok(builder.build(Rc::downgrade(&self.inner), self.command_sender.clone()))
     }
 
     /// Returns the names of all registered surfaces
@@ -1375,199 +1275,6 @@ impl Shell {
                 }
             })
             .collect()
-    }
-
-    /// Creates a selection for targeting session lock surfaces by criteria
-    pub fn select_lock(&self, selector: impl Into<crate::Selector>) -> crate::LockSelection<'_> {
-        crate::LockSelection::new(self, selector.into())
-    }
-
-    fn selector_to_output_filter(selector: &crate::Selector) -> layer_shika_adapters::OutputFilter {
-        let selector = selector.clone();
-
-        Rc::new(
-            move |component_name: &str,
-                  output_handle: OutputHandle,
-                  output_info: Option<&OutputInfo>,
-                  primary_handle: Option<OutputHandle>,
-                  active_handle: Option<OutputHandle>| {
-                let surface_info = crate::SurfaceInfo {
-                    name: component_name.to_string(),
-                    output: output_handle,
-                    instance_id: crate::SurfaceInstanceId::new(
-                        crate::SurfaceHandle::from_raw(0),
-                        output_handle,
-                    ),
-                };
-
-                selector.matches(&surface_info, output_info, primary_handle, active_handle)
-            },
-        )
-    }
-
-    pub(crate) fn on_lock_internal<F, R>(
-        &self,
-        selector: &crate::Selector,
-        callback_name: &str,
-        handler: F,
-    ) where
-        F: Fn(CallbackContext) -> R + Clone + 'static,
-        R: IntoValue,
-    {
-        let control = self.control();
-        let handler = Rc::new(handler);
-        let callback_name = callback_name.to_string();
-
-        let callback_handler = Rc::new(move |_args: &[Value]| {
-            let handler_rc = Rc::clone(&handler);
-            let control_clone = control.clone();
-            let instance_id =
-                SurfaceInstanceId::new(SurfaceHandle::from_raw(0), OutputHandle::from_raw(0));
-            let ctx = CallbackContext::new(instance_id, String::new(), control_clone);
-            handler_rc(ctx).into_value()
-        });
-
-        let filter = Self::selector_to_output_filter(selector);
-        self.inner
-            .borrow_mut()
-            .register_session_lock_callback_with_filter(&callback_name, callback_handler, filter);
-    }
-
-    pub(crate) fn on_lock_with_args_internal<F, R>(
-        &self,
-        selector: &crate::Selector,
-        callback_name: &str,
-        handler: F,
-    ) where
-        F: Fn(&[Value], CallbackContext) -> R + Clone + 'static,
-        R: IntoValue,
-    {
-        let control = self.control();
-        let handler = Rc::new(handler);
-        let callback_name = callback_name.to_string();
-
-        let callback_handler = Rc::new(move |args: &[Value]| {
-            let handler_rc = Rc::clone(&handler);
-            let control_clone = control.clone();
-            let instance_id =
-                SurfaceInstanceId::new(SurfaceHandle::from_raw(0), OutputHandle::from_raw(0));
-            let ctx = CallbackContext::new(instance_id, String::new(), control_clone);
-            handler_rc(args, ctx).into_value()
-        });
-
-        let filter = Self::selector_to_output_filter(selector);
-        self.inner
-            .borrow_mut()
-            .register_session_lock_callback_with_filter(&callback_name, callback_handler, filter);
-    }
-
-    pub(crate) fn register_lock_property_internal(
-        &self,
-        selector: &crate::Selector,
-        property_name: &str,
-        value: Value,
-    ) {
-        use layer_shika_adapters::create_lock_property_operation_with_output_filter;
-
-        let filter = Self::selector_to_output_filter(selector);
-        let property_operation = create_lock_property_operation_with_output_filter(
-            property_name,
-            value,
-            move |component_name, output_handle, output_info, primary, active| {
-                filter(component_name, output_handle, output_info, primary, active)
-            },
-        );
-        self.inner
-            .borrow_mut()
-            .register_session_lock_property_operation(property_operation);
-    }
-
-    pub(crate) fn with_selected_lock<F>(&self, selector: &crate::Selector, mut f: F)
-    where
-        F: FnMut(&str, &ComponentInstance),
-    {
-        let system = self.inner.borrow();
-        let (primary, active) = self.get_output_handles();
-
-        let Some(component_name) = system.session_lock_component_name() else {
-            return;
-        };
-
-        system.iter_lock_surfaces(&mut |output_handle, component| {
-            let surface_info = crate::SurfaceInfo {
-                name: component_name.clone(),
-                output: output_handle,
-                instance_id: crate::SurfaceInstanceId::new(
-                    crate::SurfaceHandle::from_raw(0),
-                    output_handle,
-                ),
-            };
-
-            let output_info = system.app_state().get_output_info(output_handle);
-
-            if selector.matches(&surface_info, output_info, primary, active) {
-                f(&component_name, component);
-            }
-        });
-    }
-
-    pub(crate) fn count_selected_lock(&self, selector: &crate::Selector) -> usize {
-        let system = self.inner.borrow();
-        let (primary, active) = self.get_output_handles();
-
-        let Some(component_name) = system.session_lock_component_name() else {
-            return 0;
-        };
-
-        let mut count = 0;
-        system.iter_lock_surfaces(&mut |output_handle, _component| {
-            let surface_info = crate::SurfaceInfo {
-                name: component_name.clone(),
-                output: output_handle,
-                instance_id: crate::SurfaceInstanceId::new(
-                    crate::SurfaceHandle::from_raw(0),
-                    output_handle,
-                ),
-            };
-
-            let output_info = system.app_state().get_output_info(output_handle);
-
-            if selector.matches(&surface_info, output_info, primary, active) {
-                count += 1;
-            }
-        });
-        count
-    }
-
-    pub(crate) fn get_selected_lock_info(
-        &self,
-        selector: &crate::Selector,
-    ) -> Vec<crate::SurfaceInfo> {
-        let system = self.inner.borrow();
-        let (primary, active) = self.get_output_handles();
-
-        let Some(component_name) = system.session_lock_component_name() else {
-            return Vec::new();
-        };
-
-        let mut info_vec = Vec::new();
-        system.iter_lock_surfaces(&mut |output_handle, _component| {
-            let surface_info = crate::SurfaceInfo {
-                name: component_name.clone(),
-                output: output_handle,
-                instance_id: crate::SurfaceInstanceId::new(
-                    crate::SurfaceHandle::from_raw(0),
-                    output_handle,
-                ),
-            };
-
-            let output_info = system.app_state().get_output_info(output_handle);
-
-            if selector.matches(&surface_info, output_info, primary, active) {
-                info_vec.push(surface_info);
-            }
-        });
-        info_vec
     }
 }
 

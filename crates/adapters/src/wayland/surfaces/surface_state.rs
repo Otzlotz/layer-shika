@@ -3,12 +3,11 @@ use std::cell::RefCell;
 use super::surface_builder::SurfaceStateBuilder;
 use super::component_state::ComponentState;
 use super::rendering_state::RenderingState;
-use super::event_context::{EventContext, SharedPointerSerial};
-use super::popup_manager::PopupManager;
+use super::event_context::EventContext;
 use super::surface_renderer::SurfaceRendererParams;
 use super::display_metrics::{DisplayMetrics, SharedDisplayMetrics};
 use crate::wayland::managed_proxies::{
-    ManagedWlPointer, ManagedWlSurface, ManagedZwlrLayerSurfaceV1,
+    ManagedWlSurface, ManagedZwlrLayerSurfaceV1,
     ManagedWpFractionalScaleV1, ManagedWpViewport,
 };
 use crate::rendering::femtovg::main_window::FemtoVGWindow;
@@ -33,8 +32,6 @@ pub struct SurfaceState {
     rendering: RenderingState<FemtoVGWindow>,
     event_context: RefCell<EventContext>,
     display_metrics: SharedDisplayMetrics,
-    #[allow(dead_code)]
-    pointer: ManagedWlPointer,
 }
 
 impl SurfaceState {
@@ -71,11 +68,6 @@ impl SurfaceState {
                 .ok_or_else(|| LayerShikaError::InvalidInput {
                     message: "Layer surface is required".into(),
                 })?;
-        let pointer_rc = builder
-            .pointer
-            .ok_or_else(|| LayerShikaError::InvalidInput {
-                message: "Pointer is required".into(),
-            })?;
 
         let viewport = builder
             .viewport
@@ -86,7 +78,6 @@ impl SurfaceState {
         let layer_surface =
             ManagedZwlrLayerSurfaceV1::new(layer_surface_rc, Rc::clone(&connection));
         let surface = ManagedWlSurface::new(Rc::clone(&surface_rc), Rc::clone(&connection));
-        let pointer = ManagedWlPointer::new(pointer_rc, Rc::clone(&connection));
 
         let has_fractional_scale = fractional_scale.is_some();
         let size = builder.size.unwrap_or_default();
@@ -119,7 +110,6 @@ impl SurfaceState {
             rendering,
             event_context: RefCell::new(event_context),
             display_metrics,
-            pointer,
         })
     }
 
@@ -199,7 +189,6 @@ impl SurfaceState {
         self.display_metrics
             .borrow_mut()
             .update_output_size(output_size);
-        self.event_context.borrow().update_output_size(output_size);
     }
 
     pub fn set_input_region(&mut self, region: &WlRegion) {
@@ -240,10 +229,6 @@ impl SurfaceState {
         self.event_context.borrow().scale_factor()
     }
 
-    pub const fn display_metrics(&self) -> &SharedDisplayMetrics {
-        &self.display_metrics
-    }
-
     pub fn last_pointer_serial(&self) -> u32 {
         self.event_context.borrow().last_pointer_serial()
     }
@@ -254,28 +239,12 @@ impl SurfaceState {
             .set_last_pointer_serial(serial);
     }
 
-    pub fn set_shared_pointer_serial(&mut self, shared_serial: Rc<SharedPointerSerial>) {
-        self.event_context
-            .borrow_mut()
-            .set_shared_pointer_serial(shared_serial);
-    }
-
-    pub fn set_popup_manager(&mut self, popup_manager: Rc<PopupManager>) {
-        self.event_context
-            .borrow_mut()
-            .set_popup_manager(popup_manager);
-    }
-
     pub fn set_entered_surface(&self, surface: &WlSurface) {
         self.event_context.borrow_mut().set_entered_surface(surface);
     }
 
     pub fn clear_entered_surface(&self) {
         self.event_context.borrow_mut().clear_entered_surface();
-    }
-
-    pub fn is_popup_active(&self) -> bool {
-        self.event_context.borrow().is_popup_active()
     }
 
     pub fn dispatch_to_active_window(&self, event: WindowEvent) {
@@ -317,17 +286,8 @@ impl SurfaceState {
         if let Some(main_fractional_scale) = self.rendering.fractional_scale() {
             if (**main_fractional_scale.inner()).id() == fractional_scale_id {
                 self.update_scale_factor(scale_120ths);
-                return;
             }
         }
-
-        self.event_context
-            .borrow()
-            .update_scale_for_fractional_scale_object(fractional_scale_proxy, scale_120ths);
-    }
-
-    pub fn popup_manager(&self) -> Option<Rc<PopupManager>> {
-        self.event_context.borrow().popup_manager().cloned()
     }
 }
 

@@ -32,10 +32,6 @@ members = [
     "examples/declarative-config",
     "examples/event-loop",
     "examples/runtime-surface-config",
-    "examples/session-lock",
-    "examples/session-lock-selectors",
-    "examples/session-lock-standalone",
-    "examples/simple-popup",
     "examples/surface-input-region",
 ]
 
@@ -55,17 +51,17 @@ glutin = { version = "0.32.3", default-features = false, features = [
 spin_on = "0.1"
 log = "0.4.29"
 raw-window-handle = "0.6.2"
-slint = { version = "1.15.1", default-features = false, features = [
+slint = { version = "1.18.1", default-features = false, features = [
     "compat-1-2",
     "renderer-femtovg",
-    "backend-winit-wayland",
 ] }
-slint-interpreter = { version = "1.15.1", default-features = false, features = [
+slint-interpreter = { version = "1.18.1", default-features = false, features = [
     "compat-1-2",
 ] }
 smithay-client-toolkit = "0.20.0"
 thiserror = "2.0.18"
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+wayland-backend = { version = "0.3.17", features = ["client_system"] }
 wayland-client = "0.31.12"
 wayland-protocols = { version = "0.32.10", features = ["client", "staging"] }
 xkbcommon = { version = "0.9.0", features = ["wayland"] }

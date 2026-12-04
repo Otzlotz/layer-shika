@@ -1,9 +1,6 @@
 use crate::logger;
-use crate::wayland::session_lock::LockSurfaceOutputContext;
 use crate::wayland::surfaces::app_state::AppState;
 use crate::wayland::surfaces::display_metrics::DisplayMetrics;
-use crate::wayland::surfaces::surface_state::SurfaceState;
-use layer_shika_domain::value_objects::output_handle::OutputHandle;
 use layer_shika_domain::value_objects::output_info::OutputGeometry;
 use smithay_client_toolkit::reexports::protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::ZwlrLayerShellV1,
@@ -20,14 +17,9 @@ use wayland_client::{
         wl_pointer::{self, WlPointer},
         wl_region::WlRegion,
         wl_registry::{Event, WlRegistry},
-        wl_seat::WlSeat,
+        wl_seat::{self, WlSeat},
         wl_surface::WlSurface,
     },
-};
-use wayland_protocols::ext::session_lock::v1::client::{
-    ext_session_lock_manager_v1::ExtSessionLockManagerV1,
-    ext_session_lock_surface_v1::{self, ExtSessionLockSurfaceV1},
-    ext_session_lock_v1::{self, ExtSessionLockV1},
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
@@ -35,12 +27,6 @@ use wayland_protocols::wp::fractional_scale::v1::client::{
 };
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
-};
-use wayland_protocols::xdg::shell::client::{
-    xdg_popup::{self, XdgPopup},
-    xdg_positioner::XdgPositioner,
-    xdg_surface::{self, XdgSurface},
-    xdg_wm_base::{self, XdgWmBase},
 };
 
 impl Dispatch<ZwlrLayerSurfaceV1, ()> for AppState {
@@ -120,6 +106,7 @@ impl Dispatch<WlOutput, ()> for AppState {
                     is_preferred
                 );
                 if is_current {
+                    state.set_output_mode(&output_id, width, height);
                     for surface in state.all_surfaces_for_output_mut(&output_id) {
                         surface.handle_output_mode(width, height);
                     }
@@ -213,22 +200,7 @@ fn handle_pointer_enter_event(
 ) {
     let surface_id = surface.id();
 
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_pointer_enter(serial, surface, surface_x, surface_y) {
-            state.set_active_surface_key(None);
-            return;
-        }
-    }
-
     if let Some(key) = state.get_key_by_surface(&surface_id).cloned() {
-        if let Some(layer_surface) = state.get_surface_by_key_mut(&key) {
-            layer_surface.handle_pointer_enter(serial, surface, surface_x, surface_y);
-        }
-        state.set_active_surface_key(Some(key));
-        return;
-    }
-
-    if let Some(key) = state.get_key_by_popup(&surface_id).cloned() {
         if let Some(layer_surface) = state.get_surface_by_key_mut(&key) {
             layer_surface.handle_pointer_enter(serial, surface, surface_x, surface_y);
         }
@@ -237,25 +209,12 @@ fn handle_pointer_enter_event(
 }
 
 fn handle_pointer_motion_event(state: &mut AppState, surface_x: f64, surface_y: f64) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_pointer_motion(surface_x, surface_y) {
-            return;
-        }
-    }
-
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_pointer_motion(surface_x, surface_y);
     }
 }
 
 fn handle_pointer_leave_event(state: &mut AppState) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_pointer_leave() {
-            state.set_active_surface_key(None);
-            return;
-        }
-    }
-
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_pointer_leave();
     }
@@ -268,68 +227,36 @@ fn handle_pointer_button_event(
     button: u32,
     button_state: WEnum<wl_pointer::ButtonState>,
 ) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_pointer_button(serial, button, button_state) {
-            return;
-        }
-    }
-
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_pointer_button(serial, button, button_state);
     }
 }
 
 fn handle_pointer_axis_source_event(state: &mut AppState, axis_source: wl_pointer::AxisSource) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_axis_source(axis_source) {
-            return;
-        }
-    }
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_axis_source(axis_source);
     }
 }
 
 fn handle_pointer_axis_event(state: &mut AppState, time: u32, axis: wl_pointer::Axis, value: f64) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_axis(axis, value) {
-            return;
-        }
-    }
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_axis(time, axis, value);
     }
 }
 
 fn handle_pointer_axis_discrete_event(state: &mut AppState, axis: wl_pointer::Axis, discrete: i32) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_axis_discrete(axis, discrete) {
-            return;
-        }
-    }
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_axis_discrete(axis, discrete);
     }
 }
 
 fn handle_pointer_axis_stop_event(state: &mut AppState, time: u32, axis: wl_pointer::Axis) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_axis_stop(axis) {
-            return;
-        }
-    }
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_axis_stop(time, axis);
     }
 }
 
 fn handle_pointer_frame_event(state: &mut AppState) {
-    if let Some(manager) = state.lock_manager_mut() {
-        if manager.handle_pointer_frame() {
-            return;
-        }
-    }
-
     if let Some(surface) = state.active_surface_mut() {
         surface.handle_pointer_frame();
     }
@@ -453,109 +380,6 @@ impl Dispatch<WpFractionalScaleV1, ()> for AppState {
             for surface in state.all_outputs_mut() {
                 surface.handle_fractional_scale(proxy, scale);
             }
-
-            if let Some(manager) = state.lock_manager_mut() {
-                manager.handle_fractional_scale(&proxy.id(), scale);
-            }
-        }
-    }
-}
-
-impl Dispatch<XdgWmBase, ()> for AppState {
-    fn event(
-        _state: &mut Self,
-        xdg_wm_base: &XdgWmBase,
-        event: xdg_wm_base::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qhandle: &QueueHandle<Self>,
-    ) {
-        if let xdg_wm_base::Event::Ping { serial } = event {
-            SurfaceState::handle_xdg_wm_base_ping(xdg_wm_base, serial);
-        }
-    }
-}
-
-impl Dispatch<XdgPopup, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        xdg_popup: &XdgPopup,
-        event: xdg_popup::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qhandle: &QueueHandle<Self>,
-    ) {
-        match event {
-            xdg_popup::Event::Configure {
-                x,
-                y,
-                width,
-                height,
-            } => {
-                let popup_id = xdg_popup.id();
-                for surface in state.all_outputs_mut() {
-                    if let Some(popup_manager) = surface.popup_manager() {
-                        if popup_manager.find_by_xdg_popup(&popup_id).is_some() {
-                            surface.handle_xdg_popup_configure(xdg_popup, x, y, width, height);
-                            break;
-                        }
-                    }
-                }
-            }
-            xdg_popup::Event::PopupDone => {
-                logger::info!("XdgPopup dismissed by compositor");
-                let popup_id = xdg_popup.id();
-
-                for surface in state.all_outputs_mut() {
-                    let popup_handle = surface
-                        .popup_manager()
-                        .as_ref()
-                        .and_then(|pm| pm.find_by_xdg_popup(&popup_id));
-
-                    if popup_handle.is_some() {
-                        surface.handle_xdg_popup_done(xdg_popup);
-                        break;
-                    }
-                }
-            }
-            xdg_popup::Event::Repositioned { token } => {
-                logger::info!("XdgPopup repositioned with token {token}");
-
-                let popup_id = xdg_popup.id();
-                for surface in state.all_outputs_mut() {
-                    if let Some(popup_manager) = surface.popup_manager() {
-                        if let Some(handle) = popup_manager.find_by_xdg_popup(&popup_id) {
-                            logger::info!("Committing popup surface after reposition");
-                            popup_manager.commit_popup_surface(handle.key());
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<XdgSurface, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        xdg_surface: &XdgSurface,
-        event: xdg_surface::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qhandle: &QueueHandle<Self>,
-    ) {
-        if let xdg_surface::Event::Configure { serial } = event {
-            let xdg_surface_id = xdg_surface.id();
-            for surface in state.all_outputs_mut() {
-                if let Some(popup_manager) = surface.popup_manager() {
-                    if popup_manager.find_by_xdg_surface(&xdg_surface_id).is_some() {
-                        surface.handle_xdg_surface_configure(xdg_surface, serial);
-                        break;
-                    }
-                }
-            }
         }
     }
 }
@@ -582,7 +406,6 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
 
                     let output = registry.bind::<WlOutput, _, _>(name, 4.min(version), qhandle, ());
                     let output_id = output.id();
-                    let output_for_lock = output.clone();
 
                     if let Some(manager) = state.output_manager() {
                         let mut manager_ref = manager.borrow_mut();
@@ -590,11 +413,6 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
                         logger::info!("Registered hot-plugged output with handle {handle:?}");
 
                         state.register_registry_name(name, output_id);
-                        if let Err(err) =
-                            state.handle_output_added_for_lock(&output_for_lock, qhandle)
-                        {
-                            logger::info!("Failed to add session lock surface for output: {err}");
-                        }
                     } else {
                         logger::info!("No output manager available yet (startup initialization)");
                     }
@@ -606,8 +424,6 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
                 if let Some(output_id) = state.unregister_registry_name(name) {
                     logger::info!("Output with registry name {name} removed, cleaning up...");
 
-                    state.handle_output_removed_for_lock(&output_id);
-
                     if let Some(manager) = state.output_manager() {
                         let mut manager_ref = manager.borrow_mut();
                         manager_ref.remove_output(&output_id, state);
@@ -615,85 +431,6 @@ impl Dispatch<WlRegistry, GlobalListContents> for AppState {
                 }
             }
             _ => {}
-        }
-    }
-}
-
-impl Dispatch<ExtSessionLockV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        _proxy: &ExtSessionLockV1,
-        event: ext_session_lock_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _queue_handle: &QueueHandle<Self>,
-    ) {
-        match event {
-            ext_session_lock_v1::Event::Locked => {
-                if let Some(manager) = state.lock_manager_mut() {
-                    manager.handle_locked();
-                }
-            }
-            ext_session_lock_v1::Event::Finished => {
-                if let Some(manager) = state.lock_manager_mut() {
-                    manager.handle_finished();
-                }
-                state.clear_lock_manager();
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ExtSessionLockSurfaceV1, ()> for AppState {
-    fn event(
-        state: &mut Self,
-        lock_surface: &ExtSessionLockSurfaceV1,
-        event: ext_session_lock_surface_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _queue_handle: &QueueHandle<Self>,
-    ) {
-        if let ext_session_lock_surface_v1::Event::Configure {
-            serial,
-            width,
-            height,
-        } = event
-        {
-            let lock_surface_id = lock_surface.id();
-
-            let (output_handle, output_info) = if let Some(manager) = state.lock_manager() {
-                if let Some(output_id) = manager.find_output_id_for_lock_surface(&lock_surface_id) {
-                    let handle = state.get_handle_by_output_id(&output_id);
-                    let info = handle.and_then(|h| state.get_output_info(h).cloned());
-                    (handle.unwrap_or_else(|| OutputHandle::from_raw(0)), info)
-                } else {
-                    (OutputHandle::from_raw(0), None)
-                }
-            } else {
-                (OutputHandle::from_raw(0), None)
-            };
-
-            let output_registry = state.output_registry();
-            let primary_handle = output_registry.primary_handle();
-            let active_handle = output_registry.active_handle();
-
-            let output_ctx = LockSurfaceOutputContext {
-                output_handle,
-                output_info,
-                primary_handle,
-                active_handle,
-            };
-
-            if let Some(manager) = state.lock_manager_mut() {
-                manager.handle_surface_configured(
-                    &lock_surface_id,
-                    serial,
-                    width,
-                    height,
-                    output_ctx,
-                );
-            }
         }
     }
 }
@@ -722,10 +459,25 @@ impl_empty_dispatch_app!(
     (WlSurface, ()),
     (WlRegion, ()),
     (ZwlrLayerShellV1, ()),
-    (ExtSessionLockManagerV1, ()),
-    (WlSeat, ()),
     (WpFractionalScaleManagerV1, ()),
     (WpViewporter, ()),
-    (WpViewport, ()),
-    (XdgPositioner, ())
+    (WpViewport, ())
 );
+
+impl Dispatch<WlSeat, ()> for AppState {
+    fn event(
+        state: &mut Self,
+        seat: &WlSeat,
+        event: <WlSeat as Proxy>::Event,
+        (): &(),
+        conn: &Connection,
+        qhandle: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            state.set_seat_capabilities(seat, caps, qhandle, conn);
+        }
+    }
+}

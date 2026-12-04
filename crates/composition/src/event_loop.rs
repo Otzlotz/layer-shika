@@ -8,6 +8,7 @@ use layer_shika_adapters::platform::calloop::{
     EventSource, Generic, Interest, Mode, PostAction, RegistrationToken, TimeoutAction, Timer,
     channel,
 };
+use layer_shika_adapters::platform::slint::platform::update_timers_and_animations;
 use layer_shika_adapters::{AppState, WaylandSystemOps};
 
 use crate::{Error, Result};
@@ -54,13 +55,21 @@ impl EventLoopHandle {
     /// Register a custom event source with the event loop
     ///
     /// Returns a registration token that can be used to remove the source later.
-    pub fn insert_source<S, F, R>(&self, source: S, callback: F) -> Result<RegistrationToken>
+    pub fn insert_source<S, F, R>(&self, source: S, mut callback: F) -> Result<RegistrationToken>
     where
         S: EventSource<Ret = R> + 'static,
         F: FnMut(S::Event, &mut S::Metadata, &mut AppState) -> R + 'static,
     {
         let system = self.system.upgrade().ok_or(Error::SystemDropped)?;
         let loop_handle = system.borrow().event_loop_handle();
+
+        // Slint dates the start of an animation to the last clock tick it was given. If
+        // the loop was asleep before, the start would lie in the past and the animation
+        // would already be over by the first frame. So advance the clock before every callback.
+        let callback = move |event, metadata: &mut S::Metadata, state: &mut AppState| {
+            update_timers_and_animations();
+            callback(event, metadata, state)
+        };
 
         loop_handle.insert_source(source, callback).map_err(|e| {
             Error::Adapter(
